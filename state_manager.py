@@ -1,8 +1,9 @@
 """SQLite state management for clarification sessions and ticket tracking."""
-import sqlite3
 import json
-from datetime import datetime, timezone, timedelta
-from typing import Optional, Dict, Any, List
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
 from config import CONFIG
 
 

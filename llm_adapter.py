@@ -1,13 +1,14 @@
 """LLM Provider Adapter with Gemini, DeepSeek, OpenAI, Anthropic support and Auto-Retry/Failover resilience."""
-import json
-import re
 import asyncio
-import random
+import json
 import logging
+import random
+import re
 from abc import ABC, abstractmethod
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 import aiohttp
+
 from config import CONFIG
 
 logger = logging.getLogger("teamtrustgate")
@@ -532,7 +533,7 @@ class ResilientFailoverProvider(LLMProvider):
                 name = provider.__class__.__name__
                 logger.warning(f"llm failover: {name} провалился на [{method}]: {e}")
                 if provider is not self._all[-1]:
-                    logger.info(f"llm failover: переключаемся на следующий провайдер")
+                    logger.info("llm failover: переключаемся на следующий провайдер")
         raise RuntimeError(
             f"Все LLM-провайдеры недоступны для [{method}]: {last_err}"
         )

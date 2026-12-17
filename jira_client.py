@@ -4,14 +4,15 @@
 Поиск мигрирован на новый /rest/api/3/search/jql (POST с телом запроса).
 Остальные операции (issue, transitions, comment) работают на /rest/api/2.
 """
+import asyncio
 import base64
 import json
 import logging
-import asyncio
 from datetime import datetime, timedelta, timezone
-from typing import Optional, List, Dict, Any
+from typing import Any, Dict, List, Optional
 
 import aiohttp
+
 from config import CONFIG
 
 logger = logging.getLogger("teamtrustgate")
