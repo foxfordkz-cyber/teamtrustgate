@@ -84,11 +84,12 @@ class LLMProvider(ABC):
                     logger.warning(f"dedup: LLM вернул {len(hallucinated)} несуществующих ключей, отброшены")
                 return valid
         except ValueError:
-            # Fallback: ищем ключи тикетов прямо в тексте
+            # В свободном тексте ищем только целые ключи: TT-1 не совпадает с TT-10.
             found = []
             for ticket in candidates:
-                if ticket["key"] in text:
-                    found.append(ticket["key"])
+                key = ticket["key"]
+                if key and re.search(rf"\b{re.escape(key)}\b", text):
+                    found.append(key)
             return found
         return []
 
