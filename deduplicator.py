@@ -1,10 +1,10 @@
 """Deduplication logic: LLM semantic batch compare + keyword fallback."""
 import logging
-from typing import Optional, Dict, Any, List
+from typing import Any, Dict, List, Optional
 
+from config import CONFIG
 from jira_client import JIRA_CLIENT
 from llm_adapter import LLMProvider
-from config import CONFIG
 
 logger = logging.getLogger("teamtrustgate")
 

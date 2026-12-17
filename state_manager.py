@@ -1,8 +1,9 @@
 """SQLite state management for clarification sessions and ticket tracking."""
-import sqlite3
 import json
-from datetime import datetime, timezone, timedelta
-from typing import Optional, Dict, Any, List
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
 from config import CONFIG
 
 
@@ -102,8 +103,11 @@ class StateManager:
             conn.execute(
                 """UPDATE sessions SET state=?, collected_answers=?, round=?, analysis_json=?, updated_at=?
                 WHERE chat_id=?""",
-                (state, json.dumps(collected_answers, ensure_ascii=False), round_num,
-                 json.dumps(analysis_json, ensure_ascii=False) if analysis_json else None, now, chat_id)
+                (
+                    state, json.dumps(collected_answers, ensure_ascii=False), round_num,
+                    json.dumps(analysis_json, ensure_ascii=False) if analysis_json is not None else None,
+                    now, chat_id,
+                ),
             )
             conn.commit()
 
@@ -118,8 +122,11 @@ class StateManager:
             conn.execute(
                 """INSERT INTO failed_requests (chat_id, username, message, analysis_json, error, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)""",
-                (chat_id, username, message,
-                 json.dumps(analysis, ensure_ascii=False) if analysis else None, error, now)
+                (
+                    chat_id, username, message,
+                    json.dumps(analysis, ensure_ascii=False) if analysis is not None else None,
+                    error, now,
+                ),
             )
             conn.commit()
 
@@ -149,6 +156,7 @@ class StateManager:
             if not row or not row["username"]:
                 return None
             return row["username"].lstrip("@").lower()
+
     def get_user_ticket_keys(
         self,
         username: str,
@@ -157,7 +165,7 @@ class StateManager:
         """
         Возвращает последние тикеты, созданные конкретным пользователем.
 
-        Username хранится в нормализованном lowercase-виде.
+        Сравнение без учёта регистра и начального @, как в get_ticket_owner.
         """
         normalized_username = (
             username or ""
@@ -173,8 +181,8 @@ class StateManager:
                 """
                 SELECT issue_key
                 FROM tracked_tickets
-                WHERE LOWER(username) = ?
-                ORDER BY created_at DESC
+                WHERE LOWER(LTRIM(username, '@')) = ?
+                ORDER BY created_at DESC, rowid DESC
                 LIMIT ?
                 """,
                 (

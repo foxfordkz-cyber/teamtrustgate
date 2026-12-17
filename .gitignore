@@ -9,6 +9,10 @@ __pycache__/
 dist/
 build/
 .env
+.env.*
+!.env.example
+.pytest_cache/
+.ruff_cache/
 *.db
 *.sqlite3
 .venv/

@@ -6,28 +6,31 @@ import csv
 import io
 import json
 import logging
-import os
-import tempfile
-from datetime import datetime, timezone, timedelta, date
+from datetime import date, datetime, timezone
 
 import matplotlib
+
 matplotlib.use("Agg")  # без GUI — для сервера
 import matplotlib.pyplot as plt
-
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler,
-    CallbackQueryHandler, filters, ContextTypes, Defaults
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    Defaults,
+    MessageHandler,
+    filters,
 )
 from telegram.helpers import escape_markdown
 
 from config import CONFIG, Config
-from state_manager import STATE_MANAGER
-from llm_adapter import get_llm_provider
-from jira_client import JIRA_CLIENT
 from deduplicator import Deduplicator
-from scorer import Scorer
+from jira_client import JIRA_CLIENT
+from llm_adapter import get_llm_provider
 from parse_utils import parse_llm_number
+from scorer import Scorer
+from state_manager import STATE_MANAGER
 
 # ── Logging ───────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -346,7 +349,7 @@ def _generate_stats_chart(jira: dict | None) -> io.BytesIO | None:
             ax1.set_title("По приоритетам", fontsize=13)
             ax1.set_xlabel("Тикетов")
             ax1.invert_yaxis()
-            for bar, val in zip(bars, values):
+            for bar, val in zip(bars, values, strict=False):
                 ax1.text(bar.get_width() + 0.1, bar.get_y() + bar.get_height() / 2,
                          str(val), va="center", fontweight="bold")
         else:
@@ -1351,7 +1354,7 @@ async def debug_handler(
         "🔧 *DEBUG: Jira API*\n",
         f"*PROJECT_KEY:* `{CONFIG.JIRA_PROJECT_KEY}`",
         f"*JIRA_URL:* `{CONFIG.JIRA_URL}`",
-        f"*Search API:* `POST /rest/api/3/search/jql`",
+        "*Search API:* `POST /rest/api/3/search/jql`",
     ]
 
     try:

@@ -140,11 +140,8 @@ def _calculate_total_score(
         raw_score / RAW_MAX_SCORE
     ) * MAX_SCORE
 
-    return _clamp(
-        normalized_score,
-        0.0,
-        MAX_SCORE,
-    )
+    # Приоритет определяется по тому же баллу, который увидит пользователь.
+    return round(_clamp(normalized_score, 0.0, MAX_SCORE), 1)
 
 
 class Scorer:
@@ -270,7 +267,7 @@ class Scorer:
                 "scorer: total_score LLM=%s проигнорирован, "
                 "Python total_score=%s",
                 llm_total,
-                round(total_score, 1),
+                total_score,
             )
 
         logger.info(
@@ -280,7 +277,7 @@ class Scorer:
             impact_score,
             confidence_score,
             strategy_fit_score,
-            round(total_score, 1),
+            total_score,
             priority,
         )
 
@@ -295,7 +292,7 @@ class Scorer:
                 strategy_fit_score,
                 1,
             ),
-            "total_score": round(total_score, 1),
+            "total_score": total_score,
             "priority": priority,
             "justification": str(
                 result.get("justification", "")
@@ -381,7 +378,7 @@ class Scorer:
             impact_score,
             confidence_score,
             strategy_fit_score,
-            round(total_score, 1),
+            total_score,
             priority,
         )
 
@@ -393,7 +390,7 @@ class Scorer:
                 2,
             ),
             "strategy_fit_score": strategy_fit_score,
-            "total_score": round(total_score, 1),
+            "total_score": total_score,
             "priority": priority,
             "justification": (
                 "Fallback scoring: LLM недоступен. "
