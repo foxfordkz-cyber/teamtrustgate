@@ -70,28 +70,32 @@ class LLMProvider(ABC):
         Парсит ответ batch-дедупликации.
         Возвращает список всех найденных ключей-дубликатов (не только первый).
         Валидирует ключи против списка кандидатов — выдуманные LLM ключи отбрасываются.
+        Ответ без списка duplicates и без единого ключа кандидата — ошибка
+        (ValueError), а не «дубликатов нет»: такой батч считается непроверенным.
         """
         valid_keys = {t["key"] for t in candidates}
         try:
             result = self._extract_json(text)
-            duplicates = result.get("duplicates", [])
-            if isinstance(duplicates, list):
-                # Фикс пункта 5: не логируем ключи — только факт нахождения
-                # Защита от галлюцинаций: оставляем только реально существующие ключи
-                valid = [k for k in duplicates if isinstance(k, str) and k in valid_keys]
-                hallucinated = [k for k in duplicates if isinstance(k, str) and k not in valid_keys]
-                if hallucinated:
-                    logger.warning(f"dedup: LLM вернул {len(hallucinated)} несуществующих ключей, отброшены")
-                return valid
         except ValueError:
             # В свободном тексте ищем только целые ключи: TT-1 не совпадает с TT-10.
-            found = []
-            for ticket in candidates:
-                key = ticket["key"]
-                if key and re.search(rf"\b{re.escape(key)}\b", text):
-                    found.append(key)
+            found = [
+                ticket["key"]
+                for ticket in candidates
+                if ticket["key"] and re.search(rf"\b{re.escape(ticket['key'])}\b", text)
+            ]
+            if not found:
+                raise ValueError("dedup: ответ модели не содержит ни JSON, ни ключей кандидатов") from None
             return found
-        return []
+
+        duplicates = result.get("duplicates") if isinstance(result, dict) else None
+        if not isinstance(duplicates, list):
+            raise ValueError("dedup: в ответе модели нет списка duplicates")
+        # Защита от галлюцинаций: оставляем только реально существующие ключи
+        valid = [k for k in duplicates if isinstance(k, str) and k in valid_keys]
+        hallucinated = [k for k in duplicates if isinstance(k, str) and k not in valid_keys]
+        if hallucinated:
+            logger.warning(f"dedup: LLM вернул {len(hallucinated)} несуществующих ключей, отброшены")
+        return valid
 
     def _extract_json(self, text: str) -> Dict[str, Any]:
         """

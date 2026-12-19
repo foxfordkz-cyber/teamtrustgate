@@ -6,21 +6,12 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from fakes import install
 
 import bot as bot_module
 from state_manager import RAW_DRAFT_CREATING, RAW_DRAFT_PENDING, StateManager
 
 REQUEST = "Клиенту Acme нужен экспорт счетов в CSV до конца месяца"
 CHAT = 101
-
-
-@pytest.fixture
-def harness(http, tmp_path, monkeypatch):
-    # ``http`` intercepts aiohttp, so a call that escapes the fakes fails fast.
-    for name in ("STATE_MANAGER", "llm", "JIRA_CLIENT", "deduplicator", "scorer"):
-        monkeypatch.setattr(bot_module, name, getattr(bot_module, name))
-    return install(bot_module, StateManager(str(tmp_path / "bot.sqlite3")), CHAT)
 
 
 async def offer_draft(h, text=REQUEST):

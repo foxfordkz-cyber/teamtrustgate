@@ -51,7 +51,23 @@ Each draft has a random id in its buttons, so buttons from older drafts and pres
 
 Jira can create an issue and still fail to return a response, for example on a network timeout. The bot therefore cannot guarantee that an issue is created exactly once. Each draft's issue gets a `ttg-draft-<id>` label. If the user confirms again after a failed or interrupted attempt, the bot first searches Jira for that label and reuses a match. If the search fails, nothing is created. Jira search can lag behind recent writes, so a duplicate is still possible. Failed attempts are recorded in SQLite with the error type only. Logs contain chat and draft ids, never request text or credentials.
 
-This applies only when extraction fails. On the normal path, a likely duplicate still gets a Jira comment before any preview, as before.
+This applies only when extraction fails.
+
+### Duplicate check during a partial LLM outage
+
+Jira returns open issues newest first. The deduplicator sends them to the model in batches of 15, so batch 1 holds the newest issues. Each batch can only confirm its own keys. A key that the model names from another batch is ignored. An answer without a `duplicates` list or a candidate key counts as a failed batch, not as "no duplicates". The check has three outcomes:
+
+- **Match.** The model confirmed a duplicate, and every newer batch was checked. The bot adds the request as a comment to the newest matching issue, as before.
+- **No match.** Every batch was checked and none had a duplicate. The bot scores the request and shows the usual preview.
+- **Incomplete.** The Jira search failed, or a batch failed before any confirmed match. A newer duplicate could be hidden in the failed batch. The bot writes nothing to Jira and asks the user what to do. It can show an unconfirmed hint: an older match confirmed by the model, or an issue with similar words. Word overlap cannot tell CSV from PDF, so a hint is never treated as a duplicate. The user can then:
+  - **Retry** the check.
+  - Continue as a **new request**. The usual preview and confirmation follow, and the issue gets a `dedup-incomplete` label.
+  - **Link** the request to the hinted issue. The bot posts one comment, without automatic retries.
+  - **Cancel**.
+
+These buttons use the same safeguards as the drafts above: a random id, the owner check, one action at a time and recovery after a restart. If a link comment times out, it may still have been posted, so the bot asks the user to check the issue before retrying.
+
+To see these cases on synthetic data, run `python examples/offline_dedup_partial.py`.
 
 To see the flow without network access or credentials, run `python examples/offline_llm_failure.py`. It uses fake Telegram, LLM and Jira objects and a temporary SQLite database.
 

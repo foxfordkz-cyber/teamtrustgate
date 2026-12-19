@@ -119,11 +119,18 @@ class FakeLLM:
 
 
 class FakeDeduplicator:
-    def __init__(self, match: Optional[dict] = None):
-        self.match = match
+    """Returns queued DedupResults, then ``default`` (no duplicates)."""
+
+    def __init__(self):
+        from deduplicator import NO_MATCH, DedupResult
+
+        self.default = DedupResult(NO_MATCH, total_batches=1, checked_batches=1)
+        self.results: list = []
+        self.calls = 0
 
     async def check_duplicate(self, problem_statement):
-        return self.match
+        self.calls += 1
+        return self.results.pop(0) if self.results else self.default
 
 
 class FakeJira:
@@ -138,6 +145,7 @@ class FakeJira:
         self.writes: list[tuple] = []
         self.searches: list[str] = []
         self.create_errors: list[BaseException] = []
+        self.comment_errors: list[BaseException] = []
         self.search_error: Optional[BaseException] = None
         self.lose_response = False
         self.gate: Optional[asyncio.Event] = None
@@ -167,8 +175,12 @@ class FakeJira:
             raise self.search_error
         return [k for k, i in self.issues.items() if label in i["labels"]]
 
-    async def add_comment(self, issue_key, comment):
-        self.writes.append(("comment", issue_key, comment))
+    async def add_comment(self, issue_key, comment, retries=3):
+        self.writes.append(("comment", issue_key, comment, retries))
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.comment_errors:
+            raise self.comment_errors.pop(0)
 
     async def delete_issue(self, issue_key):
         self.writes.append(("delete", issue_key))

@@ -14,6 +14,12 @@ RAW_DRAFT_PENDING = "awaiting_raw_confirmation"
 RAW_DRAFT_CREATING = "creating_raw"
 RAW_DRAFT_STATES = (RAW_DRAFT_PENDING, RAW_DRAFT_CREATING)
 
+# The duplicate check did not finish. The user retries it, declares the
+# request new or links it to the suggested issue; one action at a time.
+DEDUP_PENDING = "awaiting_dedup_decision"
+DEDUP_BUSY = "dedup_in_progress"
+DEDUP_STATES = (DEDUP_PENDING, DEDUP_BUSY)
+
 
 class StateManager:
     def __init__(self, db_path: str = CONFIG.DB_PATH):
@@ -250,6 +256,73 @@ class StateManager:
             cursor = conn.execute(
                 "DELETE FROM sessions WHERE chat_id = ? AND state = ? AND draft_id = ?",
                 (chat_id, RAW_DRAFT_CREATING, draft_id),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    # ── Decision after an incomplete duplicate check ─────────────────────
+    def save_dedup_decision(
+        self,
+        chat_id: int,
+        original_message: str,
+        collected_answers: list,
+        round_num: int,
+        payload: dict,
+    ) -> str:
+        """Wait for the user's choice under a fresh id, which invalidates older buttons."""
+        token = secrets.token_hex(8)
+        now = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """INSERT INTO sessions
+                (chat_id, state, original_message, collected_answers, round,
+                 analysis_json, created_at, updated_at, draft_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    state = excluded.state,
+                    original_message = excluded.original_message,
+                    collected_answers = excluded.collected_answers,
+                    round = excluded.round,
+                    analysis_json = excluded.analysis_json,
+                    updated_at = excluded.updated_at,
+                    draft_id = excluded.draft_id""",
+                (
+                    chat_id, DEDUP_PENDING, original_message,
+                    json.dumps(collected_answers, ensure_ascii=False), round_num,
+                    json.dumps(payload, ensure_ascii=False), now, now, token,
+                ),
+            )
+            conn.commit()
+        return token
+
+    def move_dedup_decision(self, chat_id: int, token: str, source: str, target: str) -> bool:
+        """Atomic state change for one decision id; False if someone else moved it."""
+        now = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
+                "UPDATE sessions SET state = ?, updated_at = ? WHERE chat_id = ? AND state = ? AND draft_id = ?",
+                (target, now, chat_id, source, token),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def discard_dedup_decision(self, chat_id: int, token: str, state: str) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
+                "DELETE FROM sessions WHERE chat_id = ? AND state = ? AND draft_id = ?",
+                (chat_id, state, token),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def reopen_interrupted_dedup_decision(self, chat_id: int, older_than: timedelta) -> bool:
+        """Reopen a decision left in progress by a crash or restart."""
+        cutoff = (datetime.now(timezone.utc) - older_than).isoformat()
+        now = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
+                "UPDATE sessions SET state = ?, updated_at = ? WHERE chat_id = ? AND state = ? AND updated_at < ?",
+                (DEDUP_PENDING, now, chat_id, DEDUP_BUSY, cutoff),
             )
             conn.commit()
             return cursor.rowcount == 1
