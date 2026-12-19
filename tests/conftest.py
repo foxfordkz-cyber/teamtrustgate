@@ -10,8 +10,15 @@ os.environ.update(
     DB_PATH=":memory:",
     JIRA_URL="https://jira.invalid",
     JIRA_PROJECT_KEY="TT",
-    JIRA_EMAIL="",
-    JIRA_API_TOKEN="",
+    # Placeholders let bot.py pass Config.validate(); they are never sent anywhere.
+    TELEGRAM_TOKEN="test-telegram-token",
+    LLM_PROVIDER="openai",
+    LLM_API_KEY="test-llm-key",
+    DEEPSEEK_API_KEY="",
+    JIRA_EMAIL="bot@example.invalid",
+    JIRA_API_TOKEN="test-jira-token",
+    ALLOWED_USERNAMES="",
+    ADMIN_USERNAMES="",
     DEDUP_MAX_RESULTS="200",
 )
 
