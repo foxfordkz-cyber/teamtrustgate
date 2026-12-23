@@ -26,12 +26,15 @@ from telegram.ext import (
 from telegram.helpers import escape_markdown
 
 from config import CONFIG, Config
-from deduplicator import Deduplicator
+from deduplicator import BATCH_SIZE, INCOMPLETE, MATCH, Deduplicator, DedupResult
 from jira_client import JIRA_CLIENT
 from llm_adapter import get_llm_provider
 from parse_utils import parse_llm_number
 from scorer import Scorer
 from state_manager import (
+    DEDUP_BUSY,
+    DEDUP_PENDING,
+    DEDUP_STATES,
     RAW_DRAFT_CREATING,
     RAW_DRAFT_STATES,
     STATE_MANAGER,
@@ -58,6 +61,11 @@ STATUS_POLL_INTERVAL = 300  # 5 минут
 # потерялся, и не создавать его второй раз (поиск Jira может отставать).
 RAW_DRAFT_LABEL_PREFIX = "ttg-draft-"
 RAW_DRAFT_PREVIEW_CHARS = 1500
+
+# Пока бот ждёт решения по черновику или по неполной проверке дублей,
+# новые сообщения и старые кнопки не должны перезаписывать сессию.
+_DECISION_STATES = RAW_DRAFT_STATES + DEDUP_STATES
+DEDUP_INCOMPLETE_LABEL = "dedup-incomplete"
 
 # ── SLA настройки ─────────────────────────────────────────────────────────
 SLA_CHECK_INTERVAL = 86400      # раз в сутки (в секундах)
@@ -208,6 +216,18 @@ def _raw_draft_keyboard(draft_id: str) -> InlineKeyboardMarkup:
         ],
     ])
 
+def _dedup_decision_keyboard(token: str, suggestion_key: str | None) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton("🔁 Повторить проверку", callback_data=f"dup:retry:{token}")],
+        [InlineKeyboardButton("➕ Это новый запрос", callback_data=f"dup:new:{token}")],
+    ]
+    if suggestion_key:
+        rows.append([
+            InlineKeyboardButton(f"💬 Добавить к {suggestion_key}", callback_data=f"dup:link:{token}")
+        ])
+    rows.append([InlineKeyboardButton("❌ Отменить", callback_data=f"dup:cancel:{token}")])
+    return InlineKeyboardMarkup(rows)
+
 # ── Helpers ───────────────────────────────────────────────────────────────
 def _error_kind(error: BaseException) -> str:
     """Тип ошибки и HTTP-статус Jira. Текст ошибки может содержать запрос или ключ."""
@@ -253,6 +273,39 @@ def _build_raw_draft_preview(draft: dict, note: str = "") -> str:
         f"📝 *Текст запроса:*\n{_escape_md(text)}\n\n"
         "Создать такой тикет, уточнить запрос (я снова попробую AI-анализ) "
         "или отменить?"
+    )
+
+def _dedup_claim_timeout() -> timedelta:
+    """Повторная проверка: поиск в Jira плюс все батчи LLM с их ретраями."""
+    batches = -(-CONFIG.DEDUP_MAX_RESULTS // BATCH_SIZE)
+    return timedelta(
+        seconds=max(600, CONFIG.JIRA_TIMEOUT * 6 + CONFIG.LLM_TIMEOUT * 4 * batches)
+    )
+
+def _build_dedup_decision(payload: dict, note: str = "") -> str:
+    checked, total = payload.get("checked_batches", 0), payload.get("total_batches", 0)
+    if total:
+        progress = f"Проверено групп заявок: {checked} из {total}."
+    else:
+        progress = "Не удалось получить список заявок из Jira."
+    key = payload.get("suggestion_key")
+    link = f"[{key}]({CONFIG.JIRA_URL}/browse/{key})" if key else ""
+    if key and payload.get("suggestion_source") == "model":
+        hint = f"\nМодель нашла похожую заявку {link}, но более свежие заявки проверить не удалось.\n"
+    elif key:
+        hint = (
+            f"\nПохожая по словам заявка: {link}. Модель её не проверила — "
+            "суть или формат (например, CSV и PDF) могут отличаться.\n"
+        )
+    else:
+        hint = ""
+    return (
+        f"{note}"
+        "⚠️ *Проверка на дубликаты не завершена.* В Jira ничего не записано.\n"
+        f"{progress}\n{hint}\n"
+        "Повторить проверку, продолжить как новый запрос"
+        + (", добавить обращение к найденной заявке" if key else "")
+        + " или отменить?"
     )
 
 async def _clear_markup(message) -> None:
@@ -755,6 +808,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _, action, draft_id = (data.split(":", 2) + ["", ""])[:3]
         await _handle_raw_draft_button(query, update, action, draft_id)
 
+    elif data.startswith("dup:"):
+        _, action, token = (data.split(":", 2) + ["", ""])[:3]
+        await _handle_dedup_button(query, update, action, token)
+
     elif data == "preview:confirm":
         session = await asyncio.to_thread(
             STATE_MANAGER.get_session,
@@ -772,7 +829,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             STATE_MANAGER.get_session,
             chat_id,
         )
-        if not session or session["state"] in RAW_DRAFT_STATES:
+        if not session or session["state"] in _DECISION_STATES:
             await query.message.reply_text("⚠️ Сессия устарела. Отправь запрос заново.")
             return
         await asyncio.to_thread(
@@ -793,7 +850,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             STATE_MANAGER.get_session,
             chat_id,
         )
-        if session and session["state"] in RAW_DRAFT_STATES:
+        if session and session["state"] in _DECISION_STATES:
             await query.message.reply_text("⚠️ Сессия устарела. Отправь запрос заново.")
             return
         await asyncio.to_thread(
@@ -901,9 +958,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                STATE_MANAGER.get_session,
                chat_id,
            )
-           if session and session["state"] in RAW_DRAFT_STATES:
+           if session and session["state"] in _DECISION_STATES:
                await query.message.reply_text(
-                   "⚠️ Сначала заверши черновик тикета: создай, уточни или отмени его."
+                   "⚠️ Сначала заверши текущий запрос: выбери действие под последним сообщением бота."
                )
                return
 
@@ -1521,6 +1578,10 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _remind_raw_draft(update, chat_id, session)
         return
 
+    if session and session["state"] in DEDUP_STATES:
+        await _remind_dedup_decision(update, chat_id, session)
+        return
+
     if session and session["state"] == "clarifying":
         await _handle_clarification(update, chat_id, text, username, session)
         return
@@ -1686,15 +1747,32 @@ async def _process_request(update, chat_id, text, username, collected_answers):
     await _show_preview(update, chat_id, analysis, username, text, collected_answers, False, 1)
 
 async def _show_preview(update, chat_id, analysis, username, raw_text, collected_answers, forced, round_num):
-    await update.message.reply_text("🔍 Проверяю на дубликаты...")
+    ctx = {
+        "analysis": analysis,
+        "raw_text": raw_text,
+        "username": username,
+        "collected_answers": collected_answers,
+        "forced": forced,
+        "round_num": round_num,
+        "owner_id": update.effective_user.id,
+    }
+    await _check_duplicates(update.message, chat_id, ctx)
 
+async def _check_duplicates(message, chat_id, ctx):
+    """
+    Подтверждённый дубликат — комментарий, как раньше. Уверенное отсутствие —
+    скоринг и превью. Неполная проверка — ничего не пишем, спрашиваем.
+    """
+    await message.reply_text("🔍 Проверяю на дубликаты...")
     try:
-        dup = await deduplicator.check_duplicate(analysis.get("problem_statement", ""))
-    except Exception as e:
-        logger.error(f"dedup_error: {e}")
-        dup = None
+        result = await deduplicator.check_duplicate(ctx["analysis"].get("problem_statement", ""))
+    except Exception as error:
+        logger.warning("dedup_error chat_id=%s error=%s", chat_id, type(error).__name__)
+        result = DedupResult(INCOMPLETE)
 
-    if dup:
+    if result.status == MATCH:
+        dup = result.match
+        username, raw_text = ctx["username"], ctx["raw_text"]
         try:
             await JIRA_CLIENT.add_comment(
                 dup["key"],
@@ -1706,7 +1784,7 @@ async def _show_preview(update, chat_id, analysis, username, raw_text, collected
             STATE_MANAGER.clear_session,
             chat_id,
         )
-        await update.message.reply_text(
+        await message.reply_text(
             f"⚠️ *Этот запрос уже есть в бэклоге:* "
             f"[{dup['key']}]({CONFIG.JIRA_URL}/browse/{dup['key']})\n"
             f"Ваше обращение учтено (добавлен комментарий).",
@@ -1714,30 +1792,190 @@ async def _show_preview(update, chat_id, analysis, username, raw_text, collected
         )
         return
 
-    await update.message.reply_text("📊 Оцениваю приоритет...")
+    if result.status == INCOMPLETE:
+        await _offer_dedup_decision(message, chat_id, ctx, result)
+        return
+
+    await _score_and_preview(message, chat_id, ctx)
+
+async def _offer_dedup_decision(message, chat_id, ctx, result):
+    payload = dict(
+        ctx,
+        suggestion_key=result.suggestion["key"] if result.suggestion else None,
+        suggestion_source=result.suggestion_source,
+        checked_batches=result.checked_batches,
+        total_batches=result.total_batches,
+    )
+    token = await asyncio.to_thread(
+        STATE_MANAGER.save_dedup_decision,
+        chat_id,
+        ctx["raw_text"],
+        ctx["collected_answers"],
+        ctx["round_num"],
+        payload,
+    )
+    logger.info(
+        "dedup_incomplete chat_id=%s decision=%s checked=%s/%s suggestion=%s",
+        chat_id, token, result.checked_batches, result.total_batches,
+        payload["suggestion_key"],
+    )
+    await message.reply_text(
+        _build_dedup_decision(payload),
+        reply_markup=_dedup_decision_keyboard(token, payload["suggestion_key"]),
+    )
+
+async def _remind_dedup_decision(update, chat_id, session):
+    note = "⚠️ Сначала выбери действие ниже.\n\n"
+    if session["state"] == DEDUP_BUSY:
+        reopened = await asyncio.to_thread(
+            STATE_MANAGER.reopen_interrupted_dedup_decision,
+            chat_id,
+            _dedup_claim_timeout(),
+        )
+        if not reopened:
+            await update.message.reply_text("⏳ Предыдущее действие ещё выполняется. Дождись результата.")
+            return
+        note = (
+            "⚠️ Предыдущее действие прервалось, его результат неизвестен. "
+            "Если ты добавлял обращение к заявке, проверь её перед повтором.\n\n"
+        )
+    payload = session.get("analysis_json") or {}
+    await update.message.reply_text(
+        _build_dedup_decision(payload, note),
+        reply_markup=_dedup_decision_keyboard(session["draft_id"], payload.get("suggestion_key")),
+    )
+
+async def _handle_dedup_button(query, update, action, token):
+    chat_id = update.effective_chat.id
+    user = update.effective_user
+
+    await asyncio.to_thread(
+        STATE_MANAGER.reopen_interrupted_dedup_decision,
+        chat_id,
+        _dedup_claim_timeout(),
+    )
+    session = await asyncio.to_thread(STATE_MANAGER.get_session, chat_id)
+    is_current = (
+        session is not None
+        and session["state"] in DEDUP_STATES
+        and bool(token)
+        and session.get("draft_id") == token
+    )
+    if not is_current:
+        await _clear_markup(query.message)
+        await query.message.reply_text(
+            "⚠️ Эти кнопки устарели или запрос уже обработан. "
+            "Используй последнее сообщение бота или отправь запрос заново."
+        )
+        return
+
+    payload = session.get("analysis_json") or {}
+    if payload.get("owner_id") != user.id:
+        await query.message.reply_text("❌ Это запрос другого пользователя.")
+        return
+    if session["state"] == DEDUP_BUSY:
+        await query.message.reply_text("⏳ Это действие уже выполняется. Дождись результата.")
+        return
+    if action not in ("retry", "new", "link", "cancel"):
+        await query.message.reply_text("⚠️ Неизвестное действие.")
+        return
+    if action == "link" and not payload.get("suggestion_key"):
+        await query.message.reply_text("⚠️ Нет заявки, к которой можно добавить обращение.")
+        return
+
+    if action == "cancel":
+        if await asyncio.to_thread(STATE_MANAGER.discard_dedup_decision, chat_id, token, DEDUP_PENDING):
+            await _clear_markup(query.message)
+            await query.message.reply_text("🚫 Запрос отменён. В Jira ничего не записано.")
+        else:
+            await query.message.reply_text("⚠️ Запрос уже обработан.")
+        return
+
+    claimed = await asyncio.to_thread(
+        STATE_MANAGER.move_dedup_decision, chat_id, token, DEDUP_PENDING, DEDUP_BUSY
+    )
+    if not claimed:
+        await query.message.reply_text("⚠️ Запрос уже обработан.")
+        return
+    await _clear_markup(query.message)
+
+    ctx = {
+        key: payload.get(key)
+        for key in ("analysis", "raw_text", "username", "collected_answers",
+                    "forced", "round_num", "owner_id")
+    }
+    if action == "retry":
+        await _check_duplicates(query.message, chat_id, ctx)
+    elif action == "new":
+        await _score_and_preview(query.message, chat_id, dict(ctx, dedup_incomplete=True))
+    else:
+        await _link_to_suggestion(query.message, chat_id, token, payload)
+
+async def _link_to_suggestion(message, chat_id, token, payload):
+    """Один комментарий по явному решению пользователя, без автоповтора."""
+    key = payload["suggestion_key"]
+    try:
+        await JIRA_CLIENT.add_comment(
+            key,
+            f"Дополнительное обращение от @{payload.get('username', '')}: {payload.get('raw_text', '')}",
+            retries=1,
+        )
+    except Exception as error:
+        logger.warning(
+            "dedup_link_error chat_id=%s key=%s error=%s", chat_id, key, _error_kind(error)
+        )
+        await asyncio.to_thread(
+            STATE_MANAGER.move_dedup_decision, chat_id, token, DEDUP_BUSY, DEDUP_PENDING
+        )
+        await message.reply_text(
+            "⚠️ Jira не подтвердила комментарий. Если ответ просто не дошёл, "
+            f"он мог всё же появиться — проверь {key} перед повтором. Запрос сохранён.",
+            reply_markup=_dedup_decision_keyboard(token, key),
+        )
+        return
+    await asyncio.to_thread(
+        STATE_MANAGER.discard_dedup_decision, chat_id, token, DEDUP_BUSY
+    )
+    logger.info("dedup_linked chat_id=%s key=%s", chat_id, key)
+    await message.reply_text(
+        f"✅ Обращение добавлено комментарием к [{key}]({CONFIG.JIRA_URL}/browse/{key}).",
+        reply_markup=_dup_keyboard(key),
+    )
+
+async def _score_and_preview(message, chat_id, ctx):
+    analysis = ctx["analysis"]
+    await message.reply_text("📊 Оцениваю приоритет...")
     try:
         scoring = await scorer.score(analysis)
     except Exception as e:
         logger.error(f"scoring_error: {e}")
         scoring = {"total_score": 0, "priority": "Low", "justification": "Scoring failed"}
 
+    data = {
+        "analysis": analysis,
+        "scoring":  scoring,
+        "raw_text": ctx["raw_text"],
+        "username": ctx["username"],
+        "forced":   ctx["forced"],
+    }
+    preview = _build_preview(analysis, scoring)
+    if ctx.get("dedup_incomplete"):
+        data["dedup_incomplete"] = True
+        preview = (
+            "⚠️ Проверка на дубликаты не завершена — тикет получит метку "
+            f"{DEDUP_INCOMPLETE_LABEL}.\n\n{preview}"
+        )
     await asyncio.to_thread(
         STATE_MANAGER.update_session,
         chat_id,
         "awaiting_confirmation",
-        collected_answers,
-        round_num,
-        {
-            "analysis": analysis,
-            "scoring":  scoring,
-            "raw_text": raw_text,
-            "username": username,
-            "forced":   forced,
-        },
+        ctx["collected_answers"],
+        ctx["round_num"],
+        data,
     )
 
-    await update.message.reply_text(
-        _build_preview(analysis, scoring),
+    await message.reply_text(
+        preview,
         reply_markup=_preview_keyboard(),
     )
 
@@ -1755,6 +1993,8 @@ async def _create_confirmed_ticket(message, chat_id, session, username):
     labels      = ["teamtrustgate", "ai-generated", "sales-request"]
     if forced:
         labels.append("insufficient-data")
+    if data.get("dedup_incomplete"):
+        labels.append(DEDUP_INCOMPLETE_LABEL)
 
     try:
         issue = await JIRA_CLIENT.create_issue(summary, description, priority, labels, due_date=due_date)

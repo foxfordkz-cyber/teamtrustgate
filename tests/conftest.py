@@ -49,3 +49,19 @@ def model_reply(http, llm):
         )
 
     return enqueue
+
+
+@pytest.fixture
+def harness(http, tmp_path, monkeypatch):
+    """bot.py wired to fake Telegram, LLM, Jira and a temporary SQLite file.
+
+    ``http`` intercepts aiohttp, so a call that escapes the fakes fails fast.
+    """
+    from fakes import install
+
+    import bot
+    from state_manager import StateManager
+
+    for name in ("STATE_MANAGER", "llm", "JIRA_CLIENT", "deduplicator", "scorer"):
+        monkeypatch.setattr(bot, name, getattr(bot, name))
+    return install(bot, StateManager(str(tmp_path / "bot.sqlite3")), 101)

@@ -726,8 +726,11 @@ class JiraClient:
             issue_key,
         )
 
-    async def add_comment(self, issue_key: str, comment: str) -> None:
-        await self._request("POST", f"/issue/{issue_key}/comment", {"body": comment})
+    async def add_comment(self, issue_key: str, comment: str, retries: int = 3) -> None:
+        """``retries`` > 1 can post the comment twice after a lost response."""
+        await self._request(
+            "POST", f"/issue/{issue_key}/comment", {"body": comment}, retries=retries
+        )
         logger.info(f"jira: комментарий добавлен к {issue_key}")
 
     def _extract_desc(self, desc) -> str:
