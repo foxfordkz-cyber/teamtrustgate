@@ -126,7 +126,7 @@ async def test_failed_first_batch_hides_nothing(dedup, backlog, model_down, mode
     assert (result.checked_batches, result.total_batches) == (1, 2)
 
 
-async def test_older_match_after_failed_newer_batch_is_only_a_suggestion(
+async def test_failed_batch_does_not_hide_later_model_match(
     dedup, backlog, model_down, model_reply
 ):
     first, last = two_batches(match_in=2)
@@ -205,7 +205,7 @@ async def test_jira_search_failure_is_incomplete(dedup, http):
         ("Duplicate: (TT-1).", MATCH, "TT-1"),
     ],
 )
-async def test_unreadable_answer_is_not_a_confident_no(
+async def test_plain_text_requires_a_complete_candidate_key(
     dedup, backlog, model_reply, text, status, key
 ):
     backlog(("TT-1", "Send alerts by email"))
@@ -216,7 +216,7 @@ async def test_unreadable_answer_is_not_a_confident_no(
     assert (result.match["key"] if result.match else None) == key
 
 
-async def test_explicit_no_match_does_not_use_word_overlap(dedup, backlog, model_reply):
+async def test_explicit_no_match_does_not_enable_keyword_fallback(dedup, backlog, model_reply):
     backlog(("TT-8", "Export sales reports to PDF"))
     model_reply({"duplicates": []})
 
@@ -224,7 +224,7 @@ async def test_explicit_no_match_does_not_use_word_overlap(dedup, backlog, model
     assert (result.status, result.suggestion) == (NO_MATCH, None)
 
 
-async def test_word_hint_prefers_best_overlap_then_recency(dedup, backlog, model_down):
+async def test_unavailable_model_uses_best_word_overlap_and_breaks_ties_by_recency(dedup, backlog, model_down):
     backlog(
         ("TT-6", ""),
         ("TT-5", "Экспорт всех отчётов в Excel"),
@@ -237,7 +237,7 @@ async def test_word_hint_prefers_best_overlap_then_recency(dedup, backlog, model
     assert (result.status, result.suggestion["key"]) == (INCOMPLETE, "TT-4")
 
 
-async def test_word_hint_needs_more_than_three_fifths_overlap(dedup, backlog, model_down):
+async def test_keyword_overlap_must_exceed_three_fifths(dedup, backlog, model_down):
     backlog(("TT-1", "Export invoices to PDF"))
     model_down()
 

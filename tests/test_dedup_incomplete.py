@@ -77,8 +77,8 @@ async def test_new_request_still_needs_preview_confirmation(harness):
 
     assert harness.jira.writes == []
     assert "dedup-incomplete" in harness.chat.sent[-1].text
-    assert harness.chat.sent[-1].buttons[0] == "preview:confirm"
-    await harness.press("preview:confirm")
+    assert harness.chat.sent[-1].buttons[0].startswith("preview:confirm:")
+    await harness.tap("Создать тикет")
     [(kind, _, _, labels, _)] = harness.jira.writes
     assert kind == "create" and "dedup-incomplete" in labels
 
@@ -136,7 +136,15 @@ async def test_failed_link_keeps_request_and_does_not_retry(harness):
     assert len(harness.jira.writes) == 1
     assert "мог всё же появиться" in harness.chat.texts[-1]
     session = harness.state.get_session(CHAT)
-    assert (session["state"], session["draft_id"]) == (DEDUP_PENDING, token)
+    assert (session["state"], session["original_message"]) == (DEDUP_PENDING, REQUEST)
+
+    await harness.press(f"dup:link:{token}")  # a second tap queued during the timeout
+    assert len(harness.jira.writes) == 1
+    await harness.say("ну что?")
+    assert "В Jira ничего не записано" not in harness.chat.texts[-1]
+    await harness.tap("Добавить к TT-1")
+    assert len(harness.jira.writes) == 2
+    assert harness.state.get_session(CHAT) is None
 
 
 async def test_concurrent_link_presses_comment_once(harness):

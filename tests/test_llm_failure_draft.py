@@ -144,7 +144,7 @@ async def test_clarify_retries_analysis_with_original_request(harness):
 
     assert harness.llm.analyze_calls[-1] == (REQUEST, ["Нужны все счета за квартал"])
     assert harness.state.get_session(CHAT)["state"] == "awaiting_confirmation"
-    assert harness.chat.sent[-1].buttons[0] == "preview:confirm"
+    assert harness.chat.sent[-1].buttons[0].startswith("preview:confirm:")
     assert harness.jira.writes == []
 
 
@@ -175,7 +175,10 @@ async def test_lost_jira_response_is_found_by_label_instead_of_recreated(harness
             (REQUEST, "TimeoutError")
         ]
 
-    await harness.press(f"raw:confirm:{draft_id}")
+    await harness.press(f"raw:confirm:{draft_id}")  # a second tap queued during the timeout
+    assert "устарел" in harness.chat.texts[-1]
+    assert harness.jira.searches == []
+    await harness.tap("Создать черновик")
     assert len(harness.jira.writes) == 1
     assert harness.jira.searches == [f"ttg-draft-{draft_id}"]
     assert "уже был создан" in harness.chat.texts[-1]
@@ -187,7 +190,7 @@ async def test_rejected_create_can_be_retried_by_a_new_press(harness):
     draft_id = await offer_draft(harness)
     harness.jira.create_errors.append(RuntimeError(f"Jira 400: {REQUEST}"))
     await harness.press(f"raw:confirm:{draft_id}")
-    await harness.press(f"raw:confirm:{draft_id}")
+    await harness.tap("Создать черновик")
 
     assert [w[0] for w in harness.jira.writes] == ["create", "create"]
     assert list(harness.jira.issues) == ["TT-1"]
@@ -202,7 +205,7 @@ async def test_failed_lookup_does_not_create(harness):
     harness.jira.create_errors.append(asyncio.TimeoutError())
     await harness.press(f"raw:confirm:{draft_id}")
     harness.jira.search_error = RuntimeError("Jira 503")
-    await harness.press(f"raw:confirm:{draft_id}")
+    await harness.tap("Создать черновик")
 
     assert len(harness.jira.writes) == 1
     assert "ничего не отправил" in harness.chat.texts[-1]
@@ -211,7 +214,7 @@ async def test_failed_lookup_does_not_create(harness):
 
 async def test_restart_mid_creation_reopens_draft_and_checks_jira_first(harness, tmp_path):
     draft_id = await offer_draft(harness)
-    assert harness.state.claim_raw_draft(CHAT, draft_id) is not None  # crash after claim
+    assert harness.state.claim_draft(CHAT, draft_id) is not None  # crash after claim
 
     harness.state = bot_module.STATE_MANAGER = StateManager(harness.state.db_path)
     await harness.press(f"raw:confirm:{draft_id}")
@@ -240,7 +243,7 @@ async def test_logs_contain_neither_request_text_nor_secrets(harness, caplog):
     draft_id = harness.state.get_session(CHAT)["draft_id"]
     harness.jira.create_errors.append(RuntimeError(f"Jira 400: {REQUEST}"))
     await harness.press(f"raw:confirm:{draft_id}")
-    await harness.press(f"raw:confirm:{draft_id}")
+    await harness.tap("Создать черновик")
 
     logs = caplog.text
     assert "raw_draft_offered" in logs and "raw_ticket_created" in logs
@@ -262,11 +265,11 @@ async def test_happy_path_still_previews_scores_and_creates(harness):
 
     await harness.say(REQUEST)
     assert harness.jira.writes == []
-    assert harness.chat.sent[-1].buttons[0] == "preview:confirm"
-    await harness.press("preview:confirm")
+    assert harness.chat.sent[-1].buttons[0].startswith("preview:confirm:")
+    await harness.tap("Создать тикет")
 
     [(kind, summary, priority, labels, retries)] = harness.jira.writes
-    assert (kind, summary, priority, retries) == ("create", "Экспорт счетов в CSV", expected["priority"], 3)
+    assert (kind, summary, priority, retries) == ("create", "Экспорт счетов в CSV", expected["priority"], 1)
     assert "raw-request" not in labels
     assert harness.state.get_session(CHAT) is None
 
@@ -275,10 +278,10 @@ def test_claim_is_atomic_across_connections(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 
     path = str(tmp_path / "bot.sqlite3")
-    draft_id = StateManager(path).save_raw_draft(CHAT, REQUEST, [], 0, {"owner_id": 1})
+    draft_id = StateManager(path).save_draft(CHAT, REQUEST, [], 0, {"owner_id": 1})
     managers = [StateManager(path) for _ in range(8)]
     with ThreadPoolExecutor(len(managers)) as pool:
-        claims = list(pool.map(lambda m: m.claim_raw_draft(CHAT, draft_id), managers))
+        claims = list(pool.map(lambda m: m.claim_draft(CHAT, draft_id), managers))
 
     winners = [c for c in claims if c is not None]
     assert len(winners) == 1 and winners[0]["previous_attempts"] == 0
@@ -297,7 +300,7 @@ def test_existing_database_gains_draft_column(tmp_path):
 
     state = StateManager(path)
     assert state.get_session(1)["draft_id"] is None
-    assert state.save_raw_draft(1, "x", [], 0, {}) == state.get_session(1)["draft_id"]
+    assert state.save_draft(1, "x", [], 0, {}) == state.get_session(1)["draft_id"]
 
 
 async def test_jira_client_sends_single_post_and_finds_label(http):

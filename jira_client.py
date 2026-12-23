@@ -674,12 +674,12 @@ class JiraClient:
         priority: str,
         labels: list,
         due_date: Optional[str] = None,
-        retries: int = 3,
+        retries: int = 1,
     ) -> Dict[str, Any]:
         """
         Creates a Story. ``retries`` > 1 resends the POST after a timeout or
         5xx, which can create a duplicate if Jira already committed the
-        first request.
+        first request, so by default there is one attempt.
         """
         jira_priority = _PRIORITY_MAP.get(priority, "Low")
         fields = {

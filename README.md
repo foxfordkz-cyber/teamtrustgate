@@ -1,14 +1,63 @@
 # TeamTrustGate
 
-TeamTrustGate turns customer requests from Telegram into Jira Cloud stories. A sales rep can describe a problem in a message, answer follow-up questions and review a proposed story before creating it. If the bot finds a matching open issue, it adds the request as a comment and links to that issue.
+TeamTrustGate turns customer requests from Telegram into Jira Cloud stories. A sales rep describes a problem in a message, answers follow-up questions and reviews the proposed story. The bot creates it only after the rep confirms. If the model finds a matching open issue, the bot adds the request to it as a comment, without asking, and links to that issue.
+
+The bot's messages are in Russian.
 
 For example, a request to export invoices as CSV should match an existing CSV export request. A request for PDF invoices calls for a different format. The [deduplication prompt](prompts/dedup_batch.md) asks the model to compare the object, action and format. Python checks each proposed issue key against the Jira results.
+
+## What a conversation looks like
+
+The request and the model's answers below are sample data. Every bot line is what `bot.py` sends: [a test](tests/test_readme_dialogue.py) replays the conversation and compares it with this text. The rep asks for an invoice export, the bot asks for the format and period, shows a preview and creates the story after the button press.
+
+```text
+Сейлз: Клиент Acme просит выгрузку оплаченных счетов, сейчас бухгалтер копирует их вручную
+
+Бот: ⏳ Анализирую запрос...
+
+Бот: ❓ В каком формате нужна выгрузка и за какой период?
+
+Сейлз: CSV, за любой выбранный период
+
+Бот: ⏳ Анализирую уточнения...
+
+Бот: 🔍 Проверяю на дубликаты...
+
+Бот: 📊 Оцениваю приоритет...
+
+Бот: 🤖 Вот что я понял из запроса:
+
+📋 Проблема:
+Бухгалтерия клиента не может выгрузить оплаченные счета в CSV за выбранный период и копирует их вручную
+
+👤 Клиент: Acme, бухгалтерия
+💰 Риск потери выручки: 6/10
+📊 Охват: Сегмент
+📆 Срок: не указан
+🎯 Приоритет: 🟡 Medium (64.8/400)
+
+Всё верно? Создаём тикет?
+[✅ Создать тикет]
+[✏️ Уточнить]  [❌ Отменить]
+
+Сейлз нажимает [✅ Создать тикет]
+
+Бот: 📝 Создаю тикет в Jira...
+
+Бот: ✅ Тикет создан: TT-100
+Приоритет: 🟡 Medium
+Скоринг: 64.8/400
+Охват: Сегмент
+Я уведомлю тебя когда статус изменится.
+[🔗 Открыть в Jira]
+[📊 Статус]  [💬 Комментарий]
+```
 
 ## Architecture
 
 1. [bot.py](bot.py) handles Telegram conversations, access checks, previews and background jobs.
 2. [llm_adapter.py](llm_adapter.py) fills [prompt templates](prompts/), calls the configured provider and parses its responses.
-3. [deduplicator.py](deduplicator.py) compares open issues in batches and falls back to word overlap if all batches fail.
+3. [deduplicator.py](deduplicator.py) compares open issues in batches. Word overlap only gives a hint when the model did not answer.
 4. [scorer.py](scorer.py) uses [parse_utils.py](parse_utils.py) to read numeric fields, computes a modified RICE score and maps it to Jira priority.
 5. [jira_client.py](jira_client.py) handles asynchronous Jira requests. [state_manager.py](state_manager.py) stores conversations, ticket ownership, failures and alerts in SQLite.
 
@@ -35,40 +84,24 @@ Install `requirements.txt` if you skipped the development install. Set environme
 
 Start polling with `python bot.py` from the repository root. Send `/start` in Telegram, then describe a request. Use `/list` to see tickets or `/cancel` to clear a conversation.
 
-## How priority and failures are handled
+## How priority is calculated
 
 Python calculates `0.4 × reach × impact × confidence × strategy fit` and rounds the result to one decimal place. Medium starts at 50, High at 120 and Highest at 250 on a 0–400 scale. The model's proposed total is used only for diagnostics. The [scoring rules](prompts/scoring.md) include examples and the enterprise risk adjustment.
 
 If scoring fails, the bot estimates priority from the extracted fields.
 
-If extraction itself fails, the bot writes nothing to Jira. It saves the request in SQLite and shows a minimal draft: a `[RAW]` summary, Low priority and the request text. The person who sent the request can then choose:
+## What is written to Jira, and when
 
-- **Create** sends one create request to Jira, without automatic retries.
-- **Clarify** keeps the request and asks for more details, then runs extraction again.
-- **Cancel** deletes the draft.
+**A new issue needs a confirmation.** Only the person whose message led to the draft can use its buttons: create, clarify or cancel. If the model fails or returns nothing usable, the bot shows a minimal draft instead of the preview: a `[RAW]` summary, Low priority and the request text. The same confirmation applies.
 
-Each draft has a random id in its buttons, so buttons from older drafts and presses by other users are refused. Only one confirmation is processed. A repeated or concurrent press gets a notice instead. A restart keeps the draft. If the bot stops during creation, the draft becomes available again after `max(120, 6 × JIRA_TIMEOUT)` seconds.
+**A duplicate gets a comment without asking.** This happens only when the model confirmed the match and every newer group of issues was checked. If the Jira search or a model call failed on the way, the bot writes nothing. It shows any similar issue as an unconfirmed hint and offers to retry, continue as a new request, link to the hint or cancel. A request continued this way gets a `dedup-incomplete` label.
 
-Jira can create an issue and still fail to return a response, for example on a network timeout. The bot therefore cannot guarantee that an issue is created exactly once. Each draft's issue gets a `ttg-draft-<id>` label. If the user confirms again after a failed or interrupted attempt, the bot first searches Jira for that label and reuses a match. If the search fails, nothing is created. Jira search can lag behind recent writes, so a duplicate is still possible. Failed attempts are recorded in SQLite with the error type only. Logs contain chat and draft ids, never request text or credentials.
+**Buttons work once.** Each draft has a random id in its buttons, so second taps, buttons under older messages and presses by other people are refused. Drafts are stored in SQLite and survive a restart. If the bot stops while creating an issue, the draft unlocks after `max(120, 6 × JIRA_TIMEOUT)` seconds.
 
-This applies only when extraction fails.
+**A lost response is not retried blindly.** Jira can create an issue and still fail to answer in time. The bot sends one create request per confirmation and labels the issue `ttg-draft-<id>`. If the attempt was not confirmed, the bot keeps the draft and says so. The next confirmation first looks for that label and reuses a match. If the search fails, nothing is created. Jira search can lag behind writes, so a duplicate is still possible. Failed attempts are recorded in SQLite.
 
-### Duplicate check during a partial LLM outage
+**The request text is kept as written.** It goes into a `{noformat}` block, so Jira does not read it as markup or notify people mentioned in it. The summary is cut to 255 characters and the request text to 30,000. The Telegram preview shows the first 1,500.
 
-Jira returns open issues newest first. The deduplicator sends them to the model in batches of 15, so batch 1 holds the newest issues. Each batch can only confirm its own keys. A key that the model names from another batch is ignored. An answer without a `duplicates` list or a candidate key counts as a failed batch, not as "no duplicates". The check has three outcomes:
-
-- **Match.** The model confirmed a duplicate, and every newer batch was checked. The bot adds the request as a comment to the newest matching issue, as before.
-- **No match.** Every batch was checked and none had a duplicate. The bot scores the request and shows the usual preview.
-- **Incomplete.** The Jira search failed, or a batch failed before any confirmed match. A newer duplicate could be hidden in the failed batch. The bot writes nothing to Jira and asks the user what to do. It can show an unconfirmed hint: an older match confirmed by the model, or an issue with similar words. Word overlap cannot tell CSV from PDF, so a hint is never treated as a duplicate. The user can then:
-  - **Retry** the check.
-  - Continue as a **new request**. The usual preview and confirmation follow, and the issue gets a `dedup-incomplete` label.
-  - **Link** the request to the hinted issue. The bot posts one comment, without automatic retries.
-  - **Cancel**.
-
-These buttons use the same safeguards as the drafts above: a random id, the owner check, one action at a time and recovery after a restart. If a link comment times out, it may still have been posted, so the bot asks the user to check the issue before retrying.
-
-To see these cases on synthetic data, run `python examples/offline_dedup_partial.py`.
-
-To see the flow without network access or credentials, run `python examples/offline_llm_failure.py`. It uses fake Telegram, LLM and Jira objects and a temporary SQLite database.
+Two scripts show these cases without network access or credentials: `python examples/offline_llm_failure.py` and `python examples/offline_dedup_partial.py`.
 
 [MIT license](LICENSE)

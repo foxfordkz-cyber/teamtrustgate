@@ -3,6 +3,7 @@
 Run from anywhere:  python examples/offline_dedup_partial.py
 """
 import asyncio
+import gc
 import os
 import sys
 import tempfile
@@ -88,4 +89,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     finally:
+        gc.collect()  # closes SQLite handles, which Windows needs before the delete
         DB_DIR.cleanup()

@@ -3,6 +3,7 @@
 Run from anywhere:  python examples/offline_llm_failure.py
 """
 import asyncio
+import gc
 import os
 import sys
 import tempfile
@@ -63,12 +64,12 @@ async def main():
     await h.press(f"raw:confirm:{draft_id}")
     seen = show(h, seen)
 
-    print("\nalice presses confirm again")
+    print("\na second tap on the old button was already on its way")
     await h.press(f"raw:confirm:{draft_id}")
     seen = show(h, seen)
 
-    print("\nalice presses the same button once more")
-    await h.press(f"raw:confirm:{draft_id}")
+    print("\nalice presses confirm under the last message")
+    await h.tap("Создать черновик")
     show(h, seen)
 
     print(f"\n[Jira writes: {len(h.jira.writes)}, issues in Jira: {list(h.jira.issues)}]")
@@ -78,4 +79,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     finally:
+        gc.collect()  # closes SQLite handles, which Windows needs before the delete
         DB_DIR.cleanup()

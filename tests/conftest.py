@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 
@@ -65,3 +66,34 @@ def harness(http, tmp_path, monkeypatch):
     for name in ("STATE_MANAGER", "llm", "JIRA_CLIENT", "deduplicator", "scorer"):
         monkeypatch.setattr(bot, name, getattr(bot, name))
     return install(bot, StateManager(str(tmp_path / "bot.sqlite3")), 101)
+
+
+@pytest.fixture
+async def live(http, llm, tmp_path, monkeypatch):
+    """bot.py with the real JiraClient, Deduplicator and Scorer.
+
+    Only Telegram, the model's extraction and scoring answers, and HTTP are fake.
+    Uses nothing introduced by the preview fix, so the same tests run on older code.
+    """
+    from fakes import FakeLLM, FakeTelegram, Harness, JiraServer
+
+    import bot
+    import jira_client
+    from deduplicator import Deduplicator
+    from scorer import Scorer
+    from state_manager import StateManager
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda *_: real_sleep(0))  # no retry pauses
+    client = jira_client.JIRA_CLIENT
+    client._circuit._reset()
+    model = FakeLLM()
+    state = StateManager(str(tmp_path / "live.sqlite3"))
+    monkeypatch.setattr(bot, "STATE_MANAGER", state)
+    monkeypatch.setattr(bot, "llm", model)
+    monkeypatch.setattr(bot, "JIRA_CLIENT", client)
+    monkeypatch.setattr(bot, "deduplicator", Deduplicator(llm))
+    monkeypatch.setattr(bot, "scorer", Scorer(model))
+    yield Harness(bot, state, model, JiraServer(http), FakeTelegram(), dedup=None)
+    await client.close()
+    client._circuit._reset()
