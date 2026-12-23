@@ -39,6 +39,20 @@ Start polling with `python bot.py` from the repository root. Send `/start` in Te
 
 Python calculates `0.4 × reach × impact × confidence × strategy fit` and rounds the result to one decimal place. Medium starts at 50, High at 120 and Highest at 250 on a 0–400 scale. The model's proposed total is used only for diagnostics. The [scoring rules](prompts/scoring.md) include examples and the enterprise risk adjustment.
 
-If scoring fails, the bot estimates priority from the extracted fields. If extraction itself fails, it attempts to create a low-priority raw ticket **without a preview**. Failed ticket creation is recorded in SQLite.
+If scoring fails, the bot estimates priority from the extracted fields.
+
+If extraction itself fails, the bot writes nothing to Jira. It saves the request in SQLite and shows a minimal draft: a `[RAW]` summary, Low priority and the request text. The person who sent the request can then choose:
+
+- **Create** sends one create request to Jira, without automatic retries.
+- **Clarify** keeps the request and asks for more details, then runs extraction again.
+- **Cancel** deletes the draft.
+
+Each draft has a random id in its buttons, so buttons from older drafts and presses by other users are refused. Only one confirmation is processed. A repeated or concurrent press gets a notice instead. A restart keeps the draft. If the bot stops during creation, the draft becomes available again after `max(120, 6 × JIRA_TIMEOUT)` seconds.
+
+Jira can create an issue and still fail to return a response, for example on a network timeout. The bot therefore cannot guarantee that an issue is created exactly once. Each draft's issue gets a `ttg-draft-<id>` label. If the user confirms again after a failed or interrupted attempt, the bot first searches Jira for that label and reuses a match. If the search fails, nothing is created. Jira search can lag behind recent writes, so a duplicate is still possible. Failed attempts are recorded in SQLite with the error type only. Logs contain chat and draft ids, never request text or credentials.
+
+This applies only when extraction fails. On the normal path, a likely duplicate still gets a Jira comment before any preview, as before.
+
+To see the flow without network access or credentials, run `python examples/offline_llm_failure.py`. It uses fake Telegram, LLM and Jira objects and a temporary SQLite database.
 
 [MIT license](LICENSE)

@@ -6,7 +6,8 @@ import csv
 import io
 import json
 import logging
-from datetime import date, datetime, timezone
+import re
+from datetime import date, datetime, timedelta, timezone
 
 import matplotlib
 
@@ -30,7 +31,11 @@ from jira_client import JIRA_CLIENT
 from llm_adapter import get_llm_provider
 from parse_utils import parse_llm_number
 from scorer import Scorer
-from state_manager import STATE_MANAGER
+from state_manager import (
+    RAW_DRAFT_CREATING,
+    RAW_DRAFT_STATES,
+    STATE_MANAGER,
+)
 
 # ── Logging ───────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -46,6 +51,13 @@ deduplicator = Deduplicator(llm)
 scorer = Scorer(llm)
 
 STATUS_POLL_INTERVAL = 300  # 5 минут
+
+# ── Черновик без AI ───────────────────────────────────────────────────────
+# Если LLM недоступен, бот показывает минимальный черновик и ждёт явного
+# подтверждения. Метка с id черновика позволяет найти тикет, если ответ Jira
+# потерялся, и не создавать его второй раз (поиск Jira может отставать).
+RAW_DRAFT_LABEL_PREFIX = "ttg-draft-"
+RAW_DRAFT_PREVIEW_CHARS = 1500
 
 # ── SLA настройки ─────────────────────────────────────────────────────────
 SLA_CHECK_INTERVAL = 86400      # раз в сутки (в секундах)
@@ -187,7 +199,68 @@ def _preview_keyboard() -> InlineKeyboardMarkup:
         ],
     ])
 
+def _raw_draft_keyboard(draft_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Создать черновик", callback_data=f"raw:confirm:{draft_id}")],
+        [
+            InlineKeyboardButton("✏️ Уточнить", callback_data=f"raw:clarify:{draft_id}"),
+            InlineKeyboardButton("❌ Отменить", callback_data=f"raw:cancel:{draft_id}"),
+        ],
+    ])
+
 # ── Helpers ───────────────────────────────────────────────────────────────
+def _error_kind(error: BaseException) -> str:
+    """Тип ошибки и HTTP-статус Jira. Текст ошибки может содержать запрос или ключ."""
+    match = re.search(r"\bJira (\d{3}):", str(error))
+    kind = type(error).__name__
+    return f"{kind} (Jira {match.group(1)})" if match else kind
+
+def _raw_claim_timeout() -> timedelta:
+    """
+    Захват старше этого считается прерванным. Поиск по метке (до 3 попыток
+    с паузами) плюс одно создание укладываются примерно в 4 × JIRA_TIMEOUT.
+    """
+    return timedelta(seconds=max(120, CONFIG.JIRA_TIMEOUT * 6))
+
+def _raw_request_text(original: str, collected: list) -> str:
+    if not collected:
+        return original
+    return f"Оригинальный запрос: {original}\nУточнения: " + " | ".join(collected)
+
+def _raw_summary(original: str) -> str:
+    first_line = next((line.strip() for line in original.splitlines() if line.strip()), "")
+    return f"[RAW] {first_line[:200] or 'Sales request'}"
+
+def _build_raw_description(draft: dict) -> str:
+    return (
+        f"*Инициатор:* @{draft.get('username', '')}\n"
+        f"*Оригинал:* {draft.get('raw_text', '')}\n\n"
+        "AI-анализ был недоступен. Приоритет Low выставлен по умолчанию, "
+        "без скоринга. Черновик подтверждён инициатором в Telegram."
+    )
+
+def _build_raw_draft_preview(draft: dict, note: str = "") -> str:
+    text = draft.get("raw_text", "")
+    if len(text) > RAW_DRAFT_PREVIEW_CHARS:
+        text = text[:RAW_DRAFT_PREVIEW_CHARS] + "…\n(в Jira уйдёт полный текст)"
+    return (
+        f"{note}"
+        "⚠️ *AI-анализ сейчас недоступен.* В Jira ничего не отправлено.\n\n"
+        "*Минимальный черновик:*\n"
+        f"📋 *Заголовок:* {_escape_md(draft.get('summary', ''))}\n"
+        "🎯 *Приоритет:* 🟢 Low (по умолчанию, без скоринга)\n"
+        "🏷 *Метка:* raw-request — команда разберёт вручную\n\n"
+        f"📝 *Текст запроса:*\n{_escape_md(text)}\n\n"
+        "Создать такой тикет, уточнить запрос (я снова попробую AI-анализ) "
+        "или отменить?"
+    )
+
+async def _clear_markup(message) -> None:
+    try:
+        await message.edit_reply_markup(reply_markup=None)
+    except Exception as error:
+        logger.debug("clear_markup failed: %s", type(error).__name__)
+
 def _build_jira_description(analysis: dict, scoring: dict, raw_text: str, requested_by: str) -> str:
     deadline = _parse_deadline(analysis)
     deadline_line = f"*Срок исполнения:* {deadline}\n" if deadline else ""
@@ -678,7 +751,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user     = update.effective_user
     username = user.username or user.first_name or str(user.id)
 
-    if data == "preview:confirm":
+    if data.startswith("raw:"):
+        _, action, draft_id = (data.split(":", 2) + ["", ""])[:3]
+        await _handle_raw_draft_button(query, update, action, draft_id)
+
+    elif data == "preview:confirm":
         session = await asyncio.to_thread(
             STATE_MANAGER.get_session,
             chat_id,
@@ -695,7 +772,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             STATE_MANAGER.get_session,
             chat_id,
         )
-        if not session:
+        if not session or session["state"] in RAW_DRAFT_STATES:
             await query.message.reply_text("⚠️ Сессия устарела. Отправь запрос заново.")
             return
         await asyncio.to_thread(
@@ -712,6 +789,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data == "preview:cancel":
+        session = await asyncio.to_thread(
+            STATE_MANAGER.get_session,
+            chat_id,
+        )
+        if session and session["state"] in RAW_DRAFT_STATES:
+            await query.message.reply_text("⚠️ Сессия устарела. Отправь запрос заново.")
+            return
         await asyncio.to_thread(
             STATE_MANAGER.clear_session,
             chat_id,
@@ -810,6 +894,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                await query.message.reply_text(
                    "❌ Ты не можешь добавлять комментарии "
                    "к чужому тикету."
+               )
+               return
+
+           session = await asyncio.to_thread(
+               STATE_MANAGER.get_session,
+               chat_id,
+           )
+           if session and session["state"] in RAW_DRAFT_STATES:
+               await query.message.reply_text(
+                   "⚠️ Сначала заверши черновик тикета: создай, уточни или отмени его."
                )
                return
 
@@ -1423,6 +1517,10 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat_id,
     )
 
+    if session and session["state"] in RAW_DRAFT_STATES:
+        await _remind_raw_draft(update, chat_id, session)
+        return
+
     if session and session["state"] == "clarifying":
         await _handle_clarification(update, chat_id, text, username, session)
         return
@@ -1515,9 +1613,7 @@ async def _handle_clarification(update, chat_id, text, username, session):
     try:
         analysis = await llm.analyze(original, collected, _prompt_with_today())
     except Exception as e:
-        logger.error(f"ai_clarification_error: {e}")
-        full_raw = f"Оригинальный запрос: {original}\nУточнения: " + " | ".join(collected)
-        await _create_raw_ticket(update, chat_id, full_raw, username, f"Ошибка: {e}")
+        await _offer_raw_draft(update, chat_id, username, original, collected, round_num, e)
         return
 
     confidence    = _safe_confidence(analysis)
@@ -1556,8 +1652,7 @@ async def _process_request(update, chat_id, text, username, collected_answers):
     try:
         analysis = await llm.analyze(text, collected_answers, _prompt_with_today())
     except Exception as e:
-        logger.error(f"ai_analysis_error: {e}")
-        await _create_raw_ticket(update, chat_id, text, username, str(e))
+        await _offer_raw_draft(update, chat_id, username, text, collected_answers, 0, e)
         return
 
     logger.info(f"ai_analysis_completed confidence={analysis.get('confidence', 0)}")
@@ -1710,49 +1805,198 @@ async def _create_confirmed_ticket(message, chat_id, session, username):
         reply_markup=_ticket_keyboard(issue["key"], is_admin=_is_admin(username)),
     )
 
-async def _create_raw_ticket(update, chat_id, text, username, error_msg):
-    await update.message.reply_text("⚠️ AI-анализ недоступен. Создаю сырой тикет...")
+async def _offer_raw_draft(update, chat_id, username, original, collected, round_num, error):
+    """Сохраняет минимальный черновик и показывает его. В Jira ничего не пишет."""
+    logger.warning(
+        "ai_analysis_error chat_id=%s error=%s", chat_id, _error_kind(error)
+    )
+    raw_text = _raw_request_text(original, collected)
+    draft = {
+        "owner_id": update.effective_user.id,
+        "username": username,
+        "summary": _raw_summary(original),
+        "raw_text": raw_text,
+    }
+    draft_id = await asyncio.to_thread(
+        STATE_MANAGER.save_raw_draft,
+        chat_id,
+        original,
+        collected,
+        round_num,
+        draft,
+    )
+    logger.info("raw_draft_offered chat_id=%s draft=%s", chat_id, draft_id)
+    await update.message.reply_text(
+        _build_raw_draft_preview(draft),
+        reply_markup=_raw_draft_keyboard(draft_id),
+    )
+
+async def _remind_raw_draft(update, chat_id, session):
+    note = "⚠️ Сначала выбери действие для черновика ниже.\n\n"
+    if session["state"] == RAW_DRAFT_CREATING:
+        reopened = await asyncio.to_thread(
+            STATE_MANAGER.reopen_interrupted_raw_draft,
+            chat_id,
+            _raw_claim_timeout(),
+        )
+        if not reopened:
+            await update.message.reply_text(
+                "⏳ Тикет по черновику ещё создаётся. Дождись результата."
+            )
+            return
+        note = (
+            "⚠️ Прошлая попытка создания прервалась, её результат неизвестен. "
+            "При подтверждении я сначала проверю, нет ли уже тикета в Jira.\n\n"
+        )
+    await update.message.reply_text(
+        _build_raw_draft_preview(session.get("analysis_json") or {}, note),
+        reply_markup=_raw_draft_keyboard(session["draft_id"]),
+    )
+
+async def _handle_raw_draft_button(query, update, action, draft_id):
+    chat_id = update.effective_chat.id
+    user = update.effective_user
+    username = user.username or user.first_name or str(user.id)
+
+    await asyncio.to_thread(
+        STATE_MANAGER.reopen_interrupted_raw_draft,
+        chat_id,
+        _raw_claim_timeout(),
+    )
+    session = await asyncio.to_thread(STATE_MANAGER.get_session, chat_id)
+    is_current = (
+        session is not None
+        and session["state"] in RAW_DRAFT_STATES
+        and bool(draft_id)
+        and session.get("draft_id") == draft_id
+    )
+    if not is_current:
+        await _clear_markup(query.message)
+        await query.message.reply_text(
+            "⚠️ Этот черновик устарел или уже обработан. "
+            "Используй последнее сообщение бота или отправь запрос заново."
+        )
+        return
+
+    draft = session.get("analysis_json") or {}
+    if draft.get("owner_id") != user.id:
+        await query.message.reply_text("❌ Это черновик другого пользователя.")
+        return
+
+    if session["state"] == RAW_DRAFT_CREATING:
+        await query.message.reply_text("⏳ Этот черновик уже отправляется в Jira. Дождись результата.")
+        return
+
+    if action == "cancel":
+        if await asyncio.to_thread(STATE_MANAGER.discard_raw_draft, chat_id, draft_id):
+            await _clear_markup(query.message)
+            await query.message.reply_text("🚫 Черновик удалён. В Jira ничего не отправлено.")
+        else:
+            await query.message.reply_text("⚠️ Черновик уже обработан.")
+        return
+
+    if action == "clarify":
+        if await asyncio.to_thread(STATE_MANAGER.raw_draft_to_clarifying, chat_id, draft_id):
+            await _clear_markup(query.message)
+            await query.message.reply_text(
+                "✏️ Напиши уточнение — я снова попробую AI-анализ. "
+                "Исходный запрос сохранён."
+            )
+        else:
+            await query.message.reply_text("⚠️ Черновик уже обработан.")
+        return
+
+    if action != "confirm":
+        await query.message.reply_text("⚠️ Неизвестное действие.")
+        return
+
+    claimed = await asyncio.to_thread(STATE_MANAGER.claim_raw_draft, chat_id, draft_id)
+    if claimed is None:
+        await query.message.reply_text("⚠️ Черновик уже обработан.")
+        return
+    await _clear_markup(query.message)
+    await _create_raw_from_draft(query.message, chat_id, draft_id, claimed, username)
+
+async def _create_raw_from_draft(message, chat_id, draft_id, draft, username):
+    """Одна попытка создать подтверждённый черновик. Повтор — только по новому нажатию."""
+    label = RAW_DRAFT_LABEL_PREFIX + draft_id
+    keyboard = _raw_draft_keyboard(draft_id)
+
+    if draft.get("previous_attempts"):
+        try:
+            existing = await JIRA_CLIENT.find_issue_keys_by_label(label)
+        except Exception as error:
+            logger.warning(
+                "raw_draft_lookup_error chat_id=%s draft=%s error=%s",
+                chat_id, draft_id, _error_kind(error),
+            )
+            await asyncio.to_thread(STATE_MANAGER.release_raw_draft, chat_id, draft_id)
+            await message.reply_text(
+                "⚠️ Не удалось проверить, появился ли тикет после прошлой попытки. "
+                "Чтобы не создать дубликат, я ничего не отправил. "
+                "Черновик сохранён — попробуй позже.",
+                reply_markup=keyboard,
+            )
+            return
+        if existing:
+            await _finish_raw_draft(message, chat_id, draft_id, existing[0], username, found=True)
+            return
+
+    await message.reply_text("📝 Создаю тикет в Jira...")
     try:
         issue = await JIRA_CLIENT.create_issue(
-            f"[RAW] {text[:200]}",
-            f"*Инициатор:* @{username}\n*Оригинал:* {text}\n*Ошибка AI:* {error_msg}",
+            draft.get("summary", "[RAW] Sales request"),
+            _build_raw_description(draft),
             "Low",
-            ["teamtrustgate", "raw-request", "sales-request"],
+            ["teamtrustgate", "raw-request", "sales-request", label],
+            retries=1,
         )
-        await asyncio.to_thread(
-            STATE_MANAGER.clear_session,
-            chat_id,
+    except Exception as error:
+        kind = _error_kind(error)
+        logger.warning(
+            "raw_draft_create_error chat_id=%s draft=%s error=%s", chat_id, draft_id, kind
         )
-        await asyncio.to_thread(
-            STATE_MANAGER.track_ticket,
-            issue["key"],
-            chat_id,
-            _norm(username),
-            status="",
-        )
-        await update.message.reply_text(
-            f"✅ *Сырой тикет создан:* [{issue['key']}]({issue['url']})\n"
-            f"Продуктовая команда рассмотрит запрос вручную.",
-            reply_markup=_ticket_keyboard(issue["key"], is_admin=_is_admin(username)),
-        )
-    except Exception as e:
         await asyncio.to_thread(
             STATE_MANAGER.save_failed_request,
             chat_id,
             username,
-            text,
+            draft.get("raw_text", ""),
             None,
-            str(e),
+            kind,
         )
-        await asyncio.to_thread(
-            STATE_MANAGER.clear_session,
-            chat_id,
+        await asyncio.to_thread(STATE_MANAGER.release_raw_draft, chat_id, draft_id)
+        await message.reply_text(
+            f"⚠️ Jira не подтвердила создание ({_escape_md(kind)}). "
+            "Если ответ просто не дошёл, тикет мог всё же появиться.\n\n"
+            "Черновик сохранён, сам я повторять не буду. При следующем нажатии "
+            f"«Создать» я сначала поищу тикет с меткой `{label}`.",
+            reply_markup=keyboard,
         )
-        await update.message.reply_text(
-            f"❌ Не удалось создать тикет. "
-            f"Запрос сохранён в журнале ошибок.\n"
-            f"{_escape_md(str(e)[:200])}"
-        )
+        return
+
+    await _finish_raw_draft(message, chat_id, draft_id, issue["key"], username, found=False)
+
+async def _finish_raw_draft(message, chat_id, draft_id, issue_key, username, found):
+    await asyncio.to_thread(
+        STATE_MANAGER.track_ticket,
+        issue_key,
+        chat_id,
+        _norm(username),
+        status="",
+    )
+    await asyncio.to_thread(STATE_MANAGER.finish_raw_draft, chat_id, draft_id)
+    logger.info("raw_ticket_created key=%s draft=%s found=%s", issue_key, draft_id, found)
+    headline = (
+        "✅ *Тикет уже был создан при прошлой попытке:*"
+        if found
+        else "✅ *Сырой тикет создан:*"
+    )
+    await message.reply_text(
+        f"{headline} [{issue_key}]({CONFIG.JIRA_URL}/browse/{issue_key})\n"
+        "Продуктовая команда рассмотрит запрос вручную.",
+        reply_markup=_ticket_keyboard(issue_key, is_admin=_is_admin(username)),
+    )
+
 async def _post_shutdown(
     application: Application,
 ) -> None:
