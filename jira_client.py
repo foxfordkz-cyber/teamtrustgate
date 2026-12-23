@@ -674,7 +674,13 @@ class JiraClient:
         priority: str,
         labels: list,
         due_date: Optional[str] = None,
+        retries: int = 1,
     ) -> Dict[str, Any]:
+        """
+        Creates a Story. ``retries`` > 1 resends the POST after a timeout or
+        5xx, which can create a duplicate if Jira already committed the
+        first request, so by default there is one attempt.
+        """
         jira_priority = _PRIORITY_MAP.get(priority, "Low")
         fields = {
             "project":     {"key": CONFIG.JIRA_PROJECT_KEY},
@@ -688,12 +694,22 @@ class JiraClient:
         if due_date:
             fields["duedate"] = due_date
         payload = {"fields": fields}
-        status, text = await self._request("POST", "/issue", payload)
+        status, text = await self._request("POST", "/issue", payload, retries=retries)
         data = json.loads(text)
         key  = data.get("key")
         url  = f"{CONFIG.JIRA_URL}/browse/{key}"
         logger.info(f"jira: тикет создан {key}" + (f" (due {due_date})" if due_date else ""))
         return {"key": key, "url": url}
+
+    async def find_issue_keys_by_label(self, label: str) -> List[str]:
+        """Keys of project issues carrying ``label``. Search may lag behind writes."""
+        safe_label = label.replace("\\", "").replace('"', "")
+        issues = await self._search(
+            f'project={CONFIG.JIRA_PROJECT_KEY} AND labels = "{safe_label}"',
+            ["summary"],
+            5,
+        )
+        return [issue["key"] for issue in issues if issue.get("key")]
 
     async def delete_issue(
         self,
@@ -710,8 +726,11 @@ class JiraClient:
             issue_key,
         )
 
-    async def add_comment(self, issue_key: str, comment: str) -> None:
-        await self._request("POST", f"/issue/{issue_key}/comment", {"body": comment})
+    async def add_comment(self, issue_key: str, comment: str, retries: int = 3) -> None:
+        """``retries`` > 1 can post the comment twice after a lost response."""
+        await self._request(
+            "POST", f"/issue/{issue_key}/comment", {"body": comment}, retries=retries
+        )
         logger.info(f"jira: комментарий добавлен к {issue_key}")
 
     def _extract_desc(self, desc) -> str:

@@ -6,13 +6,15 @@ import csv
 import io
 import json
 import logging
-from datetime import date, datetime, timezone
+import re
+from datetime import date, datetime, timedelta, timezone
 
 import matplotlib
 
 matplotlib.use("Agg")  # без GUI — для сервера
 import matplotlib.pyplot as plt
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -25,12 +27,19 @@ from telegram.ext import (
 from telegram.helpers import escape_markdown
 
 from config import CONFIG, Config
-from deduplicator import Deduplicator
+from deduplicator import BATCH_SIZE, INCOMPLETE, MATCH, Deduplicator, DedupResult
 from jira_client import JIRA_CLIENT
 from llm_adapter import get_llm_provider
 from parse_utils import parse_llm_number
 from scorer import Scorer
-from state_manager import STATE_MANAGER
+from state_manager import (
+    DEDUP_BUSY,
+    DEDUP_PENDING,
+    DEDUP_STATES,
+    PREVIEW_STATES,
+    RAW_DRAFT_STATES,
+    STATE_MANAGER,
+)
 
 # ── Logging ───────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -46,6 +55,28 @@ deduplicator = Deduplicator(llm)
 scorer = Scorer(llm)
 
 STATUS_POLL_INTERVAL = 300  # 5 минут
+
+# ── Черновики ─────────────────────────────────────────────────────────────
+# "preview" — превью после AI-анализа, "raw" — минимальный черновик, если LLM
+# не справился. Тикет создаётся только после подтверждения автором. Метка с id
+# черновика позволяет найти тикет, если ответ Jira потерялся, и не создавать
+# его второй раз (поиск Jira может отставать).
+_DRAFT_STATES = {"preview": PREVIEW_STATES, "raw": RAW_DRAFT_STATES}
+DRAFT_LABEL_PREFIX = "ttg-draft-"
+
+# Пока бот ждёт решения по черновику или по неполной проверке дублей,
+# новые сообщения и старые кнопки не должны перезаписывать сессию.
+_DECISION_STATES = PREVIEW_STATES + RAW_DRAFT_STATES + DEDUP_STATES
+DEDUP_INCOMPLETE_LABEL = "dedup-incomplete"
+
+# ── Лимиты текста ─────────────────────────────────────────────────────────
+# Telegram принимает до 4096 символов в сообщении, Jira — до 255 в заголовке
+# и до 32 767 в описании и комментарии. Значения ниже оставляют место подписям.
+PREVIEW_TEXT_CHARS = 1500
+PREVIEW_FIELD_CHARS = 500
+JIRA_SUMMARY_CHARS = 255
+JIRA_FIELD_CHARS = 2000
+JIRA_TEXT_CHARS = 30000
 
 # ── SLA настройки ─────────────────────────────────────────────────────────
 SLA_CHECK_INTERVAL = 86400      # раз в сутки (в секундах)
@@ -178,29 +209,219 @@ def _dup_keyboard(issue_key: str) -> InlineKeyboardMarkup:
         InlineKeyboardButton("📊 Статус", callback_data=f"status:{issue_key}"),
     ]])
 
-def _preview_keyboard() -> InlineKeyboardMarkup:
+def _draft_keyboard(kind: str, draft_id: str) -> InlineKeyboardMarkup:
+    create = "✅ Создать черновик" if kind == "raw" else "✅ Создать тикет"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Создать тикет", callback_data="preview:confirm")],
+        [InlineKeyboardButton(create, callback_data=f"{kind}:confirm:{draft_id}")],
         [
-            InlineKeyboardButton("✏️ Уточнить", callback_data="preview:clarify"),
-            InlineKeyboardButton("❌ Отменить",  callback_data="preview:cancel"),
+            InlineKeyboardButton("✏️ Уточнить", callback_data=f"{kind}:clarify:{draft_id}"),
+            InlineKeyboardButton("❌ Отменить", callback_data=f"{kind}:cancel:{draft_id}"),
         ],
     ])
 
+def _dedup_decision_keyboard(token: str, suggestion_key: str | None) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton("🔁 Повторить проверку", callback_data=f"dup:retry:{token}")],
+        [InlineKeyboardButton("➕ Это новый запрос", callback_data=f"dup:new:{token}")],
+    ]
+    if suggestion_key:
+        rows.append([
+            InlineKeyboardButton(f"💬 Добавить к {suggestion_key}", callback_data=f"dup:link:{token}")
+        ])
+    rows.append([InlineKeyboardButton("❌ Отменить", callback_data=f"dup:cancel:{token}")])
+    return InlineKeyboardMarkup(rows)
+
 # ── Helpers ───────────────────────────────────────────────────────────────
+def _clip(text: object, limit: int) -> str:
+    """Обрезает до limit единиц UTF-16: эмодзи считается за две, как в Jira."""
+    text = "" if text is None else str(text)
+    units = text.encode("utf-16-le", "surrogatepass")
+    if len(units) <= limit * 2:
+        return text
+    return units[: (limit - 1) * 2].decode("utf-16-le", "ignore") + "…"
+
+def _one_line(text: object, limit: int) -> str:
+    """Jira отклоняет заголовок с переносом строки."""
+    return _clip(" ".join(str(text or "").split()), limit)
+
+def _jira_inline(text: object) -> str:
+    """Поле внутри вики-разметки Jira: без макросов {…}, ссылок и упоминаний […]."""
+    return re.sub(r"([{}\[\]])", r"\\\1", _one_line(text, JIRA_FIELD_CHARS))
+
+def _jira_block(text: str) -> str:
+    """
+    Текст пользователя дословно. Вне {noformat} Jira разбирает его как
+    вики-разметку: теряет символы, уведомляет упомянутых и скрывает макросы.
+    """
+    safe = re.sub(r"\{(noformat[^}]*)\}", r"(\1)", _clip(text, JIRA_TEXT_CHARS), flags=re.IGNORECASE)
+    return f"{{noformat}}\n{safe}\n{{noformat}}"
+
+def _repeat_request_comment(username: str, raw_text: str) -> str:
+    return f"Дополнительное обращение от @{_jira_inline(username)}:\n{_jira_block(raw_text)}"
+
+def _error_kind(error: BaseException) -> str:
+    """Тип ошибки и HTTP-статус Jira. Текст ошибки может содержать запрос или ключ."""
+    match = re.search(r"\bJira (\d{3}):", str(error))
+    kind = type(error).__name__
+    return f"{kind} (Jira {match.group(1)})" if match else kind
+
+def _draft_claim_timeout() -> timedelta:
+    """
+    Захват старше этого считается прерванным. Поиск по метке (до 3 попыток
+    с паузами) плюс одно создание укладываются примерно в 4 × JIRA_TIMEOUT.
+    """
+    return timedelta(seconds=max(120, CONFIG.JIRA_TIMEOUT * 6))
+
+def _raw_request_text(original: str, collected: list) -> str:
+    if not collected:
+        return original
+    return f"Оригинальный запрос: {original}\nУточнения: " + " | ".join(collected)
+
+def _raw_summary(original: str) -> str:
+    return f"[RAW] {_one_line(original, 200) or 'Sales request'}"
+
+def _build_raw_description(draft: dict) -> str:
+    return (
+        f"*Инициатор:* @{_jira_inline(draft.get('username', ''))}\n"
+        f"*Оригинал:*\n{_jira_block(draft.get('raw_text', ''))}\n\n"
+        "AI-анализ не сработал. Приоритет Low выставлен по умолчанию, "
+        "без скоринга. Черновик подтверждён инициатором в Telegram."
+    )
+
+def _build_raw_draft_preview(draft: dict) -> str:
+    raw_text = draft.get("raw_text", "")
+    text = _clip(raw_text, PREVIEW_TEXT_CHARS)
+    if text != raw_text:
+        whole = _clip(raw_text, JIRA_TEXT_CHARS) == raw_text
+        text += "\n(в Jira уйдёт " + (
+            "полный текст)" if whole else f"начало текста, до {JIRA_TEXT_CHARS} символов)"
+        )
+    nothing_sent = "" if draft.get("attempts") else " В Jira ничего не отправлено."
+    return (
+        f"⚠️ *AI-анализ не сработал.*{nothing_sent}\n\n"
+        "*Минимальный черновик:*\n"
+        f"📋 *Заголовок:* {_escape_md(draft.get('summary', ''))}\n"
+        "🎯 *Приоритет:* 🟢 Low (по умолчанию, без скоринга)\n"
+        "🏷 *Метка:* raw-request — команда разберёт вручную\n\n"
+        f"📝 *Текст запроса:*\n{_escape_md(text)}\n\n"
+        "Создать такой тикет, уточнить запрос (я снова попробую AI-анализ) "
+        "или отменить?"
+    )
+
+def _draft_text(kind: str, draft: dict) -> str:
+    """То, что уйдёт в Jira после подтверждения."""
+    if kind == "raw":
+        return _build_raw_draft_preview(draft)
+    preview = _build_preview(draft.get("analysis") or {}, draft.get("scoring") or {})
+    if draft.get("dedup_incomplete"):
+        preview = (
+            "⚠️ Проверка на дубликаты не завершена — тикет получит метку "
+            f"{DEDUP_INCOMPLETE_LABEL}.\n\n{preview}"
+        )
+    return preview
+
+def _ticket_fields(kind: str, draft: dict) -> dict:
+    """Аргументы create_issue для подтверждённого черновика."""
+    if kind == "raw":
+        return {
+            "summary": draft.get("summary") or "[RAW] Sales request",
+            "description": _build_raw_description(draft),
+            "priority": "Low",
+            "labels": ["teamtrustgate", "raw-request", "sales-request"],
+        }
+    analysis = draft.get("analysis") or {}
+    scoring = draft.get("scoring") or {}
+    labels = ["teamtrustgate", "ai-generated", "sales-request"]
+    if draft.get("forced"):
+        labels.append("insufficient-data")
+    if draft.get("dedup_incomplete"):
+        labels.append(DEDUP_INCOMPLETE_LABEL)
+    return {
+        "summary": _one_line(analysis.get("problem_statement"), JIRA_SUMMARY_CHARS) or "Sales request",
+        "description": _build_jira_description(
+            analysis, scoring, draft.get("raw_text", ""), draft.get("username", "")
+        ),
+        "priority": scoring.get("priority", "Low"),
+        "labels": labels,
+        "due_date": _parse_deadline(analysis),
+    }
+
+def _owns_draft(draft: dict, user, username: str) -> bool:
+    if "owner_id" in draft:
+        return draft["owner_id"] == user.id
+    # Превью, сохранённое прошлой версией бота, хранит только username.
+    return _norm(draft.get("username", "")) == _norm(username)
+
+def _unconfirmed_attempt_note(draft: dict) -> str:
+    """Предупреждение, если прошлая попытка могла создать тикет без ответа Jira."""
+    if not draft.get("attempts"):
+        return ""
+    return (
+        "⚠️ Прошлая попытка могла создать тикет: проверь в Jira метку "
+        f"`{DRAFT_LABEL_PREFIX}{draft.get('request_id', '')}`.\n\n"
+    )
+
+def _dedup_claim_timeout() -> timedelta:
+    """Повторная проверка: поиск в Jira плюс все батчи LLM с их ретраями."""
+    batches = -(-CONFIG.DEDUP_MAX_RESULTS // BATCH_SIZE)
+    return timedelta(
+        seconds=max(600, CONFIG.JIRA_TIMEOUT * 6 + CONFIG.LLM_TIMEOUT * 4 * batches)
+    )
+
+def _build_dedup_decision(payload: dict, note: str = "") -> str:
+    checked, total = payload.get("checked_batches", 0), payload.get("total_batches", 0)
+    if total:
+        progress = f"Проверено групп заявок: {checked} из {total}."
+    else:
+        progress = "Не удалось получить список заявок из Jira."
+    key = payload.get("suggestion_key")
+    link = f"[{key}]({CONFIG.JIRA_URL}/browse/{key})" if key else ""
+    if payload.get("comment_failed"):
+        return (
+            f"{note}"
+            f"⚠️ *Jira не подтвердила комментарий* к заявке {link}. Если ответ просто "
+            "не дошёл, он мог всё же появиться — проверь заявку перед повтором. "
+            "Запрос сохранён.\n\n"
+            "Повторить проверку, продолжить как новый запрос, ещё раз добавить "
+            "обращение к заявке или отменить?"
+        )
+    if key and payload.get("suggestion_source") == "model":
+        hint = f"\nМодель нашла похожую заявку {link}, но более свежие заявки проверить не удалось.\n"
+    elif key:
+        hint = (
+            f"\nПохожая по словам заявка: {link}. Модель её не проверила — "
+            "суть или формат (например, CSV и PDF) могут отличаться.\n"
+        )
+    else:
+        hint = ""
+    return (
+        f"{note}"
+        "⚠️ *Проверка на дубликаты не завершена.* В Jira ничего не записано.\n"
+        f"{progress}\n{hint}\n"
+        "Повторить проверку, продолжить как новый запрос"
+        + (", добавить обращение к найденной заявке" if key else "")
+        + " или отменить?"
+    )
+
+async def _clear_markup(message) -> None:
+    try:
+        await message.edit_reply_markup(reply_markup=None)
+    except Exception as error:
+        logger.debug("clear_markup failed: %s", type(error).__name__)
+
 def _build_jira_description(analysis: dict, scoring: dict, raw_text: str, requested_by: str) -> str:
     deadline = _parse_deadline(analysis)
     deadline_line = f"*Срок исполнения:* {deadline}\n" if deadline else ""
     return (
-        f"*Проблема:* {analysis.get('problem_statement', '')}\n"
-        f"*Контекст клиента:* {analysis.get('client_context', '')}\n"
-        f"*Потенциальный ROI:* {analysis.get('revenue_at_risk', 0)}/10\n"
-        f"*Охват:* {analysis.get('reach', 'unknown')}\n"
+        f"*Проблема:* {_jira_inline(analysis.get('problem_statement', ''))}\n"
+        f"*Контекст клиента:* {_jira_inline(analysis.get('client_context', ''))}\n"
+        f"*Потенциальный ROI:* {_jira_inline(analysis.get('revenue_at_risk', 0))}/10\n"
+        f"*Охват:* {_jira_inline(analysis.get('reach', 'unknown'))}\n"
         f"{deadline_line}"
-        f"*Инициатор:* {requested_by}\n"
-        f"*Оригинальный запрос:* {raw_text}\n\n"
+        f"*Инициатор:* {_jira_inline(requested_by)}\n"
+        f"*Оригинальный запрос:*\n{_jira_block(raw_text)}\n\n"
         f"*AI-скоринг:* {scoring.get('total_score', 0)} ({scoring.get('priority', 'Low')})\n"
-        f"*Обоснование:* {scoring.get('justification', '')}"
+        f"*Обоснование:* {_jira_inline(scoring.get('justification', ''))}"
     )
 
 def _safe_confidence(analysis: dict) -> float:
@@ -219,7 +440,8 @@ def _priority_emoji(priority: str) -> str:
     return {"Highest": "🔴", "High": "🟠", "Medium": "🟡", "Low": "🟢"}.get(priority, "⚪")
 
 def _reach_label(reach: str) -> str:
-    return {"one_client": "Один клиент", "segment": "Сегмент", "all_clients": "Все клиенты"}.get(reach, reach)
+    known = {"one_client": "Один клиент", "segment": "Сегмент", "all_clients": "Все клиенты"}
+    return known.get(str(reach)) or _escape_md(_clip(reach, 50))
 
 def _parse_deadline(analysis: dict) -> str | None:
     """
@@ -268,9 +490,9 @@ def _build_preview(analysis: dict, scoring: dict) -> str:
     deadline = _parse_deadline(analysis)
     return (
         "🤖 *Вот что я понял из запроса:*\n\n"
-        f"📋 *Проблема:*\n{_escape_md(analysis.get('problem_statement', ''))}\n\n"
-        f"👤 *Клиент:* {_escape_md(analysis.get('client_context', 'не указан'))}\n"
-        f"💰 *Риск потери выручки:* {analysis.get('revenue_at_risk', 0)}/10\n"
+        f"📋 *Проблема:*\n{_escape_md(_clip(analysis.get('problem_statement', ''), PREVIEW_TEXT_CHARS))}\n\n"
+        f"👤 *Клиент:* {_escape_md(_clip(analysis.get('client_context', 'не указан'), PREVIEW_FIELD_CHARS))}\n"
+        f"💰 *Риск потери выручки:* {_escape_md(_clip(analysis.get('revenue_at_risk', 0), 20))}/10\n"
         f"📊 *Охват:* {_reach_label(reach)}\n"
         f"📆 *Срок:* {_deadline_label(deadline)}\n"
         f"🎯 *Приоритет:* {_priority_emoji(priority)} {_escape_md(priority)} "
@@ -671,53 +893,29 @@ async def _check_sla(context: ContextTypes.DEFAULT_TYPE):
 # ── Callback query handler ─────────────────────────────────────────────────
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query    = update.callback_query
-    await query.answer()
+    try:
+        await query.answer()
+    except TelegramError as error:
+        # Нажатие старше нескольких секунд (например, бот перезапускался)
+        # подтвердить уже нельзя, но выполнить его нужно.
+        logger.debug("query.answer failed: %s", type(error).__name__)
 
     data     = query.data or ""
     chat_id  = update.effective_chat.id
     user     = update.effective_user
     username = user.username or user.first_name or str(user.id)
 
-    if data == "preview:confirm":
-        session = await asyncio.to_thread(
-            STATE_MANAGER.get_session,
-            chat_id,
-        )
-        if not session or session.get("state") != "awaiting_confirmation":
-            await query.message.reply_text("⚠️ Сессия устарела. Отправь запрос заново.")
-            return
-        await query.message.edit_reply_markup(reply_markup=None)
-        await query.message.reply_text("📝 Создаю тикет в Jira...")
-        await _create_confirmed_ticket(query.message, chat_id, session, username)
+    if not _is_allowed(user.username or ""):
+        await query.message.reply_text("❌ Доступ ограничен.")
+        return
 
-    elif data == "preview:clarify":
-        session = await asyncio.to_thread(
-            STATE_MANAGER.get_session,
-            chat_id,
-        )
-        if not session:
-            await query.message.reply_text("⚠️ Сессия устарела. Отправь запрос заново.")
-            return
-        await asyncio.to_thread(
-            STATE_MANAGER.update_session,
-            chat_id,
-            "clarifying",
-            session.get("collected_answers", []),
-            session.get("round", 0),
-            session.get("analysis_json"),
-        )
-        await query.message.edit_reply_markup(reply_markup=None)
-        await query.message.reply_text(
-            "✏️ Что именно нужно уточнить или исправить? Напиши — я пересоздам превью."
-        )
+    if data.startswith(("preview:", "raw:")):
+        kind, action, draft_id = (data.split(":", 2) + ["", ""])[:3]
+        await _handle_draft_button(query, update, kind, action, draft_id)
 
-    elif data == "preview:cancel":
-        await asyncio.to_thread(
-            STATE_MANAGER.clear_session,
-            chat_id,
-        )
-        await query.message.edit_reply_markup(reply_markup=None)
-        await query.message.reply_text("🚫 Создание тикета отменено.")
+    elif data.startswith("dup:"):
+        _, action, token = (data.split(":", 2) + ["", ""])[:3]
+        await _handle_dedup_button(query, update, action, token)
 
     elif data.startswith("transition:"):
         _, transition_type, issue_key = data.split(":", 2)
@@ -810,6 +1008,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                await query.message.reply_text(
                    "❌ Ты не можешь добавлять комментарии "
                    "к чужому тикету."
+               )
+               return
+
+           session = await asyncio.to_thread(
+               STATE_MANAGER.get_session,
+               chat_id,
+           )
+           if session and session["state"] in _DECISION_STATES:
+               await query.message.reply_text(
+                   "⚠️ Сначала заверши текущий запрос: выбери действие под последним сообщением бота."
                )
                return
 
@@ -1423,6 +1631,15 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat_id,
     )
 
+    for kind, states in _DRAFT_STATES.items():
+        if session and session["state"] in states:
+            await _remind_draft(update, chat_id, session, kind)
+            return
+
+    if session and session["state"] in DEDUP_STATES:
+        await _remind_dedup_decision(update, chat_id, session)
+        return
+
     if session and session["state"] == "clarifying":
         await _handle_clarification(update, chat_id, text, username, session)
         return
@@ -1431,16 +1648,6 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _handle_comment(update, chat_id, text, username, session)
         return
 
-    if session and session["state"] == "awaiting_confirmation":
-        await update.message.reply_text(
-            "⚠️ У тебя уже есть неподтверждённое превью тикета.\n\n"
-            "Сначала выбери действие:\n"
-            "✅ создать тикет;\n"
-            "✏️ уточнить текущий запрос;\n"
-            "❌ отменить его.",
-            reply_markup=_preview_keyboard(),
-        )
-        return
     logger.info(f"request_received chat_id={chat_id} msg_len={len(text)}")
     await asyncio.to_thread(
         STATE_MANAGER.create_session,
@@ -1450,6 +1657,12 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _process_request(update, chat_id, text, username, collected_answers=[])
 
 # ── Core logic ─────────────────────────────────────────────────────────────
+async def _analyze(original: str, collected: list) -> dict:
+    analysis = await llm.analyze(original, collected, _prompt_with_today())
+    if not isinstance(analysis, dict):
+        raise ValueError("LLM вернул не JSON-объект")
+    return analysis
+
 async def _handle_comment(update, chat_id, text, username, session):
     """Добавляет текст сообщения комментарием к тикету из сессии."""
     data = session.get("analysis_json") or {}
@@ -1478,7 +1691,7 @@ async def _handle_comment(update, chat_id, text, username, session):
 
     await update.message.reply_text("💬 Добавляю комментарий...")
 
-    comment_text = f"[Telegram] @{username}: {text}"
+    comment_text = f"Комментарий из Telegram от @{_jira_inline(username)}:\n{_jira_block(text)}"
     try:
         await JIRA_CLIENT.add_comment(issue_key, comment_text)
     except Exception as e:
@@ -1513,11 +1726,9 @@ async def _handle_clarification(update, chat_id, text, username, session):
     await update.message.reply_text("⏳ Анализирую уточнения...")
 
     try:
-        analysis = await llm.analyze(original, collected, _prompt_with_today())
+        analysis = await _analyze(original, collected)
     except Exception as e:
-        logger.error(f"ai_clarification_error: {e}")
-        full_raw = f"Оригинальный запрос: {original}\nУточнения: " + " | ".join(collected)
-        await _create_raw_ticket(update, chat_id, full_raw, username, f"Ошибка: {e}")
+        await _offer_raw_draft(update, chat_id, username, original, collected, round_num, e)
         return
 
     confidence    = _safe_confidence(analysis)
@@ -1529,7 +1740,7 @@ async def _handle_clarification(update, chat_id, text, username, session):
             chat_id,
         )
         reason = analysis.get("reject_reason", "Запрос отклонён.")
-        await update.message.reply_text(f"❌ *Запрос отклонён.*\nПричина: {_escape_md(reason)}")
+        await update.message.reply_text(f"❌ *Запрос отклонён.*\nПричина: {_escape_md(_clip(reason, PREVIEW_TEXT_CHARS))}")
         return
 
     max_rounds_reached = round_num >= CONFIG.MAX_CLARIFICATION_ROUNDS
@@ -1546,7 +1757,7 @@ async def _handle_clarification(update, chat_id, text, username, session):
                 round_num,
                 analysis,
             )
-            await update.message.reply_text(f"❓ {_escape_md(missing[0])}")
+            await update.message.reply_text(f"❓ {_escape_md(_clip(missing[0], PREVIEW_TEXT_CHARS))}")
         else:
             await _show_preview(update, chat_id, analysis, username, original, collected, False, round_num)
 
@@ -1554,10 +1765,9 @@ async def _process_request(update, chat_id, text, username, collected_answers):
     await update.message.reply_text("⏳ Анализирую запрос...")
 
     try:
-        analysis = await llm.analyze(text, collected_answers, _prompt_with_today())
+        analysis = await _analyze(text, collected_answers)
     except Exception as e:
-        logger.error(f"ai_analysis_error: {e}")
-        await _create_raw_ticket(update, chat_id, text, username, str(e))
+        await _offer_raw_draft(update, chat_id, username, text, collected_answers, 0, e)
         return
 
     logger.info(f"ai_analysis_completed confidence={analysis.get('confidence', 0)}")
@@ -1571,7 +1781,7 @@ async def _process_request(update, chat_id, text, username, collected_answers):
             chat_id,
         )
         reason = analysis.get("reject_reason", "Запрос отклонён.")
-        await update.message.reply_text(f"❌ *Запрос отклонён.*\nПричина: {_escape_md(reason)}")
+        await update.message.reply_text(f"❌ *Запрос отклонён.*\nПричина: {_escape_md(_clip(reason, PREVIEW_TEXT_CHARS))}")
         return
 
     if confidence < CONFIG.CONFIDENCE_THRESHOLD:
@@ -1585,33 +1795,59 @@ async def _process_request(update, chat_id, text, username, collected_answers):
                 1,
                 analysis,
             )
-            await update.message.reply_text(f"❓ {_escape_md(missing[0])}")
+            await update.message.reply_text(f"❓ {_escape_md(_clip(missing[0], PREVIEW_TEXT_CHARS))}")
             return
 
     await _show_preview(update, chat_id, analysis, username, text, collected_answers, False, 1)
 
 async def _show_preview(update, chat_id, analysis, username, raw_text, collected_answers, forced, round_num):
-    await update.message.reply_text("🔍 Проверяю на дубликаты...")
+    if not str(analysis.get("problem_statement") or "").strip():
+        error = ValueError("LLM не вернул problem_statement")
+        await _offer_raw_draft(
+            update, chat_id, username, raw_text, collected_answers, round_num, error
+        )
+        return
+    ctx = {
+        "analysis": analysis,
+        "raw_text": raw_text,
+        "username": username,
+        "collected_answers": collected_answers,
+        "forced": forced,
+        "round_num": round_num,
+        "owner_id": update.effective_user.id,
+    }
+    await _check_duplicates(update.message, chat_id, ctx)
 
+async def _check_duplicates(message, chat_id, ctx):
+    """
+    Подтверждённый дубликат — комментарий, как раньше. Уверенное отсутствие —
+    скоринг и превью. Неполная проверка — ничего не пишем, спрашиваем.
+    """
+    await message.reply_text("🔍 Проверяю на дубликаты...")
     try:
-        dup = await deduplicator.check_duplicate(analysis.get("problem_statement", ""))
-    except Exception as e:
-        logger.error(f"dedup_error: {e}")
-        dup = None
+        result = await deduplicator.check_duplicate(ctx["analysis"].get("problem_statement", ""))
+    except Exception as error:
+        logger.warning("dedup_error chat_id=%s error=%s", chat_id, type(error).__name__)
+        result = DedupResult(INCOMPLETE)
 
-    if dup:
+    if result.status == MATCH:
+        dup = result.match
         try:
             await JIRA_CLIENT.add_comment(
-                dup["key"],
-                f"Дополнительное обращение от @{username}: {raw_text}"
+                dup["key"], _repeat_request_comment(ctx["username"], ctx["raw_text"]), retries=1
             )
-        except Exception as e:
-            logger.error(f"comment_error: {e}")
+        except Exception as error:
+            logger.warning(
+                "dedup_comment_error chat_id=%s key=%s error=%s",
+                chat_id, dup["key"], _error_kind(error),
+            )
+            await _offer_dedup_decision(message, chat_id, ctx, result)
+            return
         await asyncio.to_thread(
             STATE_MANAGER.clear_session,
             chat_id,
         )
-        await update.message.reply_text(
+        await message.reply_text(
             f"⚠️ *Этот запрос уже есть в бэклоге:* "
             f"[{dup['key']}]({CONFIG.JIRA_URL}/browse/{dup['key']})\n"
             f"Ваше обращение учтено (добавлен комментарий).",
@@ -1619,140 +1855,405 @@ async def _show_preview(update, chat_id, analysis, username, raw_text, collected
         )
         return
 
-    await update.message.reply_text("📊 Оцениваю приоритет...")
+    if result.status == INCOMPLETE:
+        await _offer_dedup_decision(message, chat_id, ctx, result)
+        return
+
+    await _score_and_preview(message, chat_id, ctx)
+
+async def _offer_dedup_decision(message, chat_id, ctx, result):
+    """Проверка не завершена, или Jira не подтвердила комментарий к найденному дубликату."""
+    candidate = result.match or result.suggestion
+    await _ask_dedup_decision(message, chat_id, dict(
+        ctx,
+        suggestion_key=candidate["key"] if candidate else None,
+        suggestion_source=result.suggestion_source,
+        checked_batches=result.checked_batches,
+        total_batches=result.total_batches,
+        check_complete=result.status == MATCH,
+        comment_failed=result.status == MATCH,
+    ))
+
+async def _ask_dedup_decision(message, chat_id, payload):
+    token = await asyncio.to_thread(
+        STATE_MANAGER.save_dedup_decision,
+        chat_id,
+        payload["raw_text"],
+        payload["collected_answers"],
+        payload["round_num"],
+        payload,
+    )
+    logger.info(
+        "dedup_incomplete chat_id=%s decision=%s checked=%s/%s suggestion=%s",
+        chat_id, token, payload["checked_batches"], payload["total_batches"],
+        payload["suggestion_key"],
+    )
+    await message.reply_text(
+        _build_dedup_decision(payload),
+        reply_markup=_dedup_decision_keyboard(token, payload["suggestion_key"]),
+    )
+
+async def _remind_dedup_decision(update, chat_id, session):
+    note = "⚠️ Сначала выбери действие ниже.\n\n"
+    if session["state"] == DEDUP_BUSY:
+        reopened = await asyncio.to_thread(
+            STATE_MANAGER.reopen_interrupted_dedup_decision,
+            chat_id,
+            _dedup_claim_timeout(),
+        )
+        if not reopened:
+            await update.message.reply_text("⏳ Предыдущее действие ещё выполняется. Дождись результата.")
+            return
+        note = (
+            "⚠️ Предыдущее действие прервалось, его результат неизвестен. "
+            "Если ты добавлял обращение к заявке, проверь её перед повтором.\n\n"
+        )
+    payload = session.get("analysis_json") or {}
+    await update.message.reply_text(
+        _build_dedup_decision(payload, note),
+        reply_markup=_dedup_decision_keyboard(session["draft_id"], payload.get("suggestion_key")),
+    )
+
+async def _handle_dedup_button(query, update, action, token):
+    chat_id = update.effective_chat.id
+    user = update.effective_user
+
+    await asyncio.to_thread(
+        STATE_MANAGER.reopen_interrupted_dedup_decision,
+        chat_id,
+        _dedup_claim_timeout(),
+    )
+    session = await asyncio.to_thread(STATE_MANAGER.get_session, chat_id)
+    is_current = (
+        session is not None
+        and session["state"] in DEDUP_STATES
+        and bool(token)
+        and session.get("draft_id") == token
+    )
+    if not is_current:
+        await _clear_markup(query.message)
+        await query.message.reply_text(
+            "⚠️ Эти кнопки устарели или запрос уже обработан. "
+            "Используй последнее сообщение бота или отправь запрос заново."
+        )
+        return
+
+    payload = session.get("analysis_json") or {}
+    if payload.get("owner_id") != user.id:
+        await query.message.reply_text("❌ Это запрос другого пользователя.")
+        return
+    if session["state"] == DEDUP_BUSY:
+        await query.message.reply_text("⏳ Это действие уже выполняется. Дождись результата.")
+        return
+    if action not in ("retry", "new", "link", "cancel"):
+        await query.message.reply_text("⚠️ Неизвестное действие.")
+        return
+    if action == "link" and not payload.get("suggestion_key"):
+        await query.message.reply_text("⚠️ Нет заявки, к которой можно добавить обращение.")
+        return
+
+    if action == "cancel":
+        if await asyncio.to_thread(STATE_MANAGER.discard_dedup_decision, chat_id, token, DEDUP_PENDING):
+            await _clear_markup(query.message)
+            nothing_sent = "" if payload.get("comment_failed") else " В Jira ничего не записано."
+            await query.message.reply_text(f"🚫 Запрос отменён.{nothing_sent}")
+        else:
+            await query.message.reply_text("⚠️ Запрос уже обработан.")
+        return
+
+    claimed = await asyncio.to_thread(
+        STATE_MANAGER.move_dedup_decision, chat_id, token, DEDUP_PENDING, DEDUP_BUSY
+    )
+    if not claimed:
+        await query.message.reply_text("⚠️ Запрос уже обработан.")
+        return
+    await _clear_markup(query.message)
+
+    ctx = {
+        key: payload.get(key)
+        for key in ("analysis", "raw_text", "username", "collected_answers",
+                    "forced", "round_num", "owner_id")
+    }
+    if action == "retry":
+        await _check_duplicates(query.message, chat_id, ctx)
+    elif action == "new":
+        incomplete = not payload.get("check_complete")
+        await _score_and_preview(query.message, chat_id, dict(ctx, dedup_incomplete=incomplete))
+    else:
+        await _link_to_suggestion(query.message, chat_id, token, payload)
+
+async def _link_to_suggestion(message, chat_id, token, payload):
+    """Один комментарий по явному решению пользователя, без автоповтора."""
+    key = payload["suggestion_key"]
+    try:
+        await JIRA_CLIENT.add_comment(
+            key,
+            _repeat_request_comment(payload.get("username", ""), payload.get("raw_text", "")),
+            retries=1,
+        )
+    except Exception as error:
+        logger.warning(
+            "dedup_link_error chat_id=%s key=%s error=%s", chat_id, key, _error_kind(error)
+        )
+        await _ask_dedup_decision(message, chat_id, dict(payload, comment_failed=True))
+        return
+    await asyncio.to_thread(
+        STATE_MANAGER.discard_dedup_decision, chat_id, token, DEDUP_BUSY
+    )
+    logger.info("dedup_linked chat_id=%s key=%s", chat_id, key)
+    await message.reply_text(
+        f"✅ Обращение добавлено комментарием к [{key}]({CONFIG.JIRA_URL}/browse/{key}).",
+        reply_markup=_dup_keyboard(key),
+    )
+
+async def _score_and_preview(message, chat_id, ctx):
+    analysis = ctx["analysis"]
+    await message.reply_text("📊 Оцениваю приоритет...")
     try:
         scoring = await scorer.score(analysis)
     except Exception as e:
         logger.error(f"scoring_error: {e}")
         scoring = {"total_score": 0, "priority": "Low", "justification": "Scoring failed"}
 
-    await asyncio.to_thread(
-        STATE_MANAGER.update_session,
+    draft = {
+        "owner_id": ctx["owner_id"],
+        "username": ctx["username"],
+        "raw_text": ctx["raw_text"],
+        "analysis": analysis,
+        "scoring":  scoring,
+        "forced":   ctx["forced"],
+        "dedup_incomplete": bool(ctx.get("dedup_incomplete")),
+    }
+    draft_id = await asyncio.to_thread(
+        STATE_MANAGER.save_draft,
         chat_id,
-        "awaiting_confirmation",
-        collected_answers,
+        ctx["raw_text"],
+        ctx["collected_answers"],
+        ctx["round_num"],
+        draft,
+        PREVIEW_STATES,
+    )
+    await message.reply_text(
+        _draft_text("preview", draft),
+        reply_markup=_draft_keyboard("preview", draft_id),
+    )
+
+async def _offer_raw_draft(update, chat_id, username, original, collected, round_num, error):
+    """Сохраняет минимальный черновик и показывает его. В Jira ничего не пишет."""
+    logger.warning(
+        "ai_analysis_error chat_id=%s error=%s", chat_id, _error_kind(error)
+    )
+    draft = {
+        "owner_id": update.effective_user.id,
+        "username": username,
+        "summary": _raw_summary(original),
+        "raw_text": _raw_request_text(original, collected),
+    }
+    draft_id = await asyncio.to_thread(
+        STATE_MANAGER.save_draft,
+        chat_id,
+        original,
+        collected,
         round_num,
-        {
-            "analysis": analysis,
-            "scoring":  scoring,
-            "raw_text": raw_text,
-            "username": username,
-            "forced":   forced,
-        },
+        draft,
+        RAW_DRAFT_STATES,
     )
-
+    logger.info("raw_draft_offered chat_id=%s draft=%s", chat_id, draft_id)
     await update.message.reply_text(
-        _build_preview(analysis, scoring),
-        reply_markup=_preview_keyboard(),
+        _draft_text("raw", draft),
+        reply_markup=_draft_keyboard("raw", draft_id),
     )
 
-async def _create_confirmed_ticket(message, chat_id, session, username):
-    data     = session.get("analysis_json", {})
-    analysis = data.get("analysis", {})
-    scoring  = data.get("scoring", {})
-    raw_text = data.get("raw_text", "")
-    forced   = data.get("forced", False)
+async def _remind_draft(update, chat_id, session, kind):
+    states = _DRAFT_STATES[kind]
+    draft = session.get("analysis_json") or {}
+    note = _unconfirmed_attempt_note(draft) + (
+        "⚠️ Сначала выбери действие для черновика ниже. "
+        "Новое сообщение я к нему не добавил.\n\n"
+    )
+    if session["state"] == states[1]:
+        reopened = await asyncio.to_thread(
+            STATE_MANAGER.reopen_interrupted_draft,
+            chat_id,
+            _draft_claim_timeout(),
+            states,
+        )
+        if not reopened:
+            await update.message.reply_text(
+                "⏳ Тикет по черновику ещё создаётся. Дождись результата."
+            )
+            return
+        note = (
+            "⚠️ Прошлая попытка создания прервалась, её результат неизвестен. "
+            "При подтверждении я сначала проверю, нет ли уже тикета в Jira.\n\n"
+        )
+    await update.message.reply_text(
+        note + _draft_text(kind, draft),
+        reply_markup=_draft_keyboard(kind, session.get("draft_id") or ""),
+    )
 
-    summary     = analysis.get("problem_statement", "Sales request")[:255]
-    description = _build_jira_description(analysis, scoring, raw_text, username)
-    priority    = scoring.get("priority", "Low")
-    due_date    = _parse_deadline(analysis)
-    labels      = ["teamtrustgate", "ai-generated", "sales-request"]
-    if forced:
-        labels.append("insufficient-data")
+async def _handle_draft_button(query, update, kind, action, draft_id):
+    chat_id = update.effective_chat.id
+    user = update.effective_user
+    username = user.username or user.first_name or str(user.id)
+    states = _DRAFT_STATES[kind]
 
+    await asyncio.to_thread(
+        STATE_MANAGER.reopen_interrupted_draft,
+        chat_id,
+        _draft_claim_timeout(),
+        states,
+    )
+    session = await asyncio.to_thread(STATE_MANAGER.get_session, chat_id)
+    # У превью от прошлой версии бота нет id ни в кнопке, ни в сессии.
+    is_current = (
+        session is not None
+        and session["state"] in states
+        and (session.get("draft_id") or "") == draft_id
+    )
+    if not is_current:
+        await _clear_markup(query.message)
+        await query.message.reply_text(
+            "⚠️ Этот черновик устарел или уже обработан. "
+            "Используй последнее сообщение бота или отправь запрос заново."
+        )
+        return
+
+    draft = session.get("analysis_json") or {}
+    if not _owns_draft(draft, user, username):
+        await query.message.reply_text("❌ Это черновик другого пользователя.")
+        return
+
+    if session["state"] == states[1]:
+        await query.message.reply_text("⏳ Этот черновик уже отправляется в Jira. Дождись результата.")
+        return
+
+    if action == "cancel":
+        if await asyncio.to_thread(STATE_MANAGER.discard_draft, chat_id, draft_id, states):
+            await _clear_markup(query.message)
+            outcome = _unconfirmed_attempt_note(draft) or "В Jira ничего не отправлено."
+            await query.message.reply_text(f"🚫 Черновик удалён. {outcome}".strip())
+        else:
+            await query.message.reply_text("⚠️ Черновик уже обработан.")
+        return
+
+    if action == "clarify":
+        if await asyncio.to_thread(STATE_MANAGER.draft_to_clarifying, chat_id, draft_id, states):
+            await _clear_markup(query.message)
+            await query.message.reply_text(
+                _unconfirmed_attempt_note(draft)
+                + "✏️ Что уточнить или исправить? Напиши — я снова проведу AI-анализ "
+                "и покажу новое превью. Исходный запрос сохранён."
+            )
+        else:
+            await query.message.reply_text("⚠️ Черновик уже обработан.")
+        return
+
+    if action != "confirm":
+        await query.message.reply_text("⚠️ Неизвестное действие.")
+        return
+
+    claimed = await asyncio.to_thread(STATE_MANAGER.claim_draft, chat_id, draft_id, states)
+    if claimed is None:
+        await query.message.reply_text("⚠️ Черновик уже обработан.")
+        return
+    await _clear_markup(query.message)
+    await _create_from_draft(query.message, chat_id, kind, draft_id, claimed, username)
+
+async def _create_from_draft(message, chat_id, kind, draft_id, draft, username):
+    """Одна попытка создать подтверждённый черновик. Повтор — только по новому нажатию."""
+    states = _DRAFT_STATES[kind]
+    label = DRAFT_LABEL_PREFIX + draft["request_id"]
+
+    if draft.get("previous_attempts"):
+        try:
+            existing = await JIRA_CLIENT.find_issue_keys_by_label(label)
+        except Exception as error:
+            logger.warning(
+                "draft_lookup_error chat_id=%s draft=%s error=%s",
+                chat_id, draft_id, _error_kind(error),
+            )
+            new_id = await asyncio.to_thread(STATE_MANAGER.release_draft, chat_id, draft_id, states)
+            await message.reply_text(
+                "⚠️ Не удалось проверить, появился ли тикет после прошлой попытки. "
+                "Чтобы не создать дубликат, я ничего не отправил. "
+                "Черновик сохранён — попробуй позже.",
+                reply_markup=_draft_keyboard(kind, new_id),
+            )
+            return
+        if existing:
+            await _finish_draft(message, chat_id, kind, draft_id, draft, existing[0], username, found=True)
+            return
+
+    await message.reply_text("📝 Создаю тикет в Jira...")
+    fields = _ticket_fields(kind, draft)
+    fields["labels"].append(label)
     try:
-        issue = await JIRA_CLIENT.create_issue(summary, description, priority, labels, due_date=due_date)
-    except Exception as e:
-        logger.error(f"jira_create_error: {e}")
+        issue = await JIRA_CLIENT.create_issue(**fields, retries=1)
+    except Exception as error:
+        error_kind = _error_kind(error)
+        logger.warning(
+            "draft_create_error chat_id=%s draft=%s error=%s", chat_id, draft_id, error_kind
+        )
         await asyncio.to_thread(
             STATE_MANAGER.save_failed_request,
             chat_id,
             username,
-            raw_text,
-            analysis,
-            str(e),
+            draft.get("raw_text", ""),
+            draft.get("analysis"),
+            error_kind if kind == "raw" else f"{error_kind}: {str(error)[:500]}",
         )
-        await asyncio.to_thread(
-            STATE_MANAGER.clear_session,
-            chat_id,
-        )
+        new_id = await asyncio.to_thread(STATE_MANAGER.release_draft, chat_id, draft_id, states)
         await message.reply_text(
-            f"Jira временно недоступна. Запрос сохранён в журнале ошибок."
-            f"Ошибка: {_escape_md(str(e)[:200])}"
+            f"⚠️ Jira не подтвердила создание ({_escape_md(error_kind)}). "
+            "Если ответ просто не дошёл, тикет мог всё же появиться.\n\n"
+            "Черновик сохранён, сам я повторять не буду. При следующем нажатии "
+            f"«Создать» я сначала поищу тикет с меткой `{label}`.",
+            reply_markup=_draft_keyboard(kind, new_id),
         )
         return
 
-    await asyncio.to_thread(
-        STATE_MANAGER.clear_session,
-        chat_id,
-    )
+    await _finish_draft(message, chat_id, kind, draft_id, draft, issue["key"], username, found=False)
+
+async def _finish_draft(message, chat_id, kind, draft_id, draft, issue_key, username, found):
     # Сохраняем владельца (нормализованный username) для проверки прав
     await asyncio.to_thread(
         STATE_MANAGER.track_ticket,
-        issue["key"],
+        issue_key,
         chat_id,
         _norm(username),
         status="",
     )
-    logger.info(f"ticket_created key={issue['key']} priority={priority} score={scoring.get('total_score', 0)}")
+    await asyncio.to_thread(STATE_MANAGER.finish_draft, chat_id, draft_id, _DRAFT_STATES[kind])
+    event = "raw_ticket_created" if kind == "raw" else "ticket_created"
+    logger.info("%s key=%s draft=%s found=%s", event, issue_key, draft_id, found)
 
-    deadline_line = f"*Срок:* {_deadline_label(due_date)}\n" if due_date else ""
-    flag = "⚠️ Данных было недостаточно, тикет создан с пометкой.\n\n" if forced else ""
+    if found:
+        headline = "✅ *Тикет уже был создан при прошлой попытке:*"
+    else:
+        headline = "✅ *Сырой тикет создан:*" if kind == "raw" else "✅ *Тикет создан:*"
+    text = f"{headline} [{issue_key}]({CONFIG.JIRA_URL}/browse/{issue_key})\n"
+    if kind == "raw":
+        text += "Продуктовая команда рассмотрит запрос вручную."
+    else:
+        analysis = draft.get("analysis") or {}
+        scoring = draft.get("scoring") or {}
+        priority = scoring.get("priority", "Low")
+        due_date = _parse_deadline(analysis)
+        if draft.get("forced"):
+            text = f"⚠️ Данных было недостаточно, тикет создан с пометкой.\n\n{text}"
+        text += (
+            f"*Приоритет:* {_priority_emoji(priority)} {_escape_md(priority)}\n"
+            f"*Скоринг:* {scoring.get('total_score', 0)}/400\n"
+            f"*Охват:* {_reach_label(analysis.get('reach', 'unknown'))}\n"
+            + (f"*Срок:* {_deadline_label(due_date)}\n" if due_date else "")
+            + "*Я уведомлю тебя когда статус изменится.*"
+        )
     await message.reply_text(
-        f"{flag}"
-        f"✅ *Тикет создан:* [{issue['key']}]({issue['url']})\n"
-        f"*Приоритет:* {_priority_emoji(priority)} {_escape_md(priority)}\n"
-        f"*Скоринг:* {scoring.get('total_score', 0)}/400\n"
-        f"*Охват:* {_escape_md(analysis.get('reach', 'unknown'))}\n"
-        f"{deadline_line}"
-        f"*Я уведомлю тебя когда статус изменится.*",
-        reply_markup=_ticket_keyboard(issue["key"], is_admin=_is_admin(username)),
+        text,
+        reply_markup=_ticket_keyboard(issue_key, is_admin=_is_admin(username)),
     )
 
-async def _create_raw_ticket(update, chat_id, text, username, error_msg):
-    await update.message.reply_text("⚠️ AI-анализ недоступен. Создаю сырой тикет...")
-    try:
-        issue = await JIRA_CLIENT.create_issue(
-            f"[RAW] {text[:200]}",
-            f"*Инициатор:* @{username}\n*Оригинал:* {text}\n*Ошибка AI:* {error_msg}",
-            "Low",
-            ["teamtrustgate", "raw-request", "sales-request"],
-        )
-        await asyncio.to_thread(
-            STATE_MANAGER.clear_session,
-            chat_id,
-        )
-        await asyncio.to_thread(
-            STATE_MANAGER.track_ticket,
-            issue["key"],
-            chat_id,
-            _norm(username),
-            status="",
-        )
-        await update.message.reply_text(
-            f"✅ *Сырой тикет создан:* [{issue['key']}]({issue['url']})\n"
-            f"Продуктовая команда рассмотрит запрос вручную.",
-            reply_markup=_ticket_keyboard(issue["key"], is_admin=_is_admin(username)),
-        )
-    except Exception as e:
-        await asyncio.to_thread(
-            STATE_MANAGER.save_failed_request,
-            chat_id,
-            username,
-            text,
-            None,
-            str(e),
-        )
-        await asyncio.to_thread(
-            STATE_MANAGER.clear_session,
-            chat_id,
-        )
-        await update.message.reply_text(
-            f"❌ Не удалось создать тикет. "
-            f"Запрос сохранён в журнале ошибок.\n"
-            f"{_escape_md(str(e)[:200])}"
-        )
 async def _post_shutdown(
     application: Application,
 ) -> None:
