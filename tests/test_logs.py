@@ -22,8 +22,9 @@ async def test_telegram_requests_do_not_log_the_token(log):
     """httpx logs every address at INFO, and Telegram's addresses contain the token."""
     me = {"id": 1, "is_bot": True, "first_name": "bot", "username": "ttg_bot"}
     transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"ok": True, "result": me}))
-    client = Bot("123456:telegram-secret", request=HTTPXRequest(httpx_kwargs={"transport": transport}))
-    assert (await client.get_me()).username == "ttg_bot"
+    request = HTTPXRequest()
+    async with httpx.AsyncClient(transport=transport) as request._client:
+        assert (await Bot("123456:telegram-secret", request=request).get_me()).username == "ttg_bot"
     assert "telegram-secret" not in log.text
 
 
