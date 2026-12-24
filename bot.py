@@ -30,7 +30,7 @@ from config import CONFIG, Config
 from deduplicator import BATCH_SIZE, INCOMPLETE, MATCH, Deduplicator, DedupResult
 from jira_client import JIRA_CLIENT
 from llm_adapter import get_llm_provider
-from parse_utils import parse_llm_number
+from parse_utils import parse_llm_boolean, parse_llm_number
 from scorer import Scorer
 from state_manager import (
     DEDUP_BUSY,
@@ -428,6 +428,12 @@ def _build_jira_description(analysis: dict, scoring: dict, raw_text: str, reques
 
 def _safe_confidence(analysis: dict) -> float:
     return parse_llm_number(analysis.get("confidence", 0))
+
+def _next_question(analysis: dict) -> str:
+    """Первый вопрос модели. Она может вернуть строку вместо списка."""
+    missing = analysis.get("missing_info")
+    questions = missing if isinstance(missing, list) else [missing]
+    return next((q.strip() for q in questions if isinstance(q, str) and q.strip()), "")
 
 def _escape_md(text: object) -> str:
     if text is None:
@@ -1734,7 +1740,7 @@ async def _handle_clarification(update, chat_id, text, username, session):
         return
 
     confidence    = _safe_confidence(analysis)
-    should_reject = analysis.get("should_reject", False)
+    should_reject = parse_llm_boolean(analysis.get("should_reject"))
 
     if should_reject:
         await asyncio.to_thread(
@@ -1745,12 +1751,12 @@ async def _handle_clarification(update, chat_id, text, username, session):
         await update.message.reply_text(f"❌ *Запрос отклонён.*\nПричина: {_escape_md(_clip(reason, PREVIEW_TEXT_CHARS))}")
         return
 
-    max_rounds_reached = round_num >= CONFIG.MAX_CLARIFICATION_ROUNDS
-    if confidence >= CONFIG.CONFIDENCE_THRESHOLD or max_rounds_reached:
-        await _show_preview(update, chat_id, analysis, username, original, collected, max_rounds_reached, round_num)
+    enough_data = confidence >= CONFIG.CONFIDENCE_THRESHOLD
+    if enough_data or round_num >= CONFIG.MAX_CLARIFICATION_ROUNDS:
+        await _show_preview(update, chat_id, analysis, username, original, collected, not enough_data, round_num)
     else:
-        missing = analysis.get("missing_info", [])
-        if missing:
+        question = _next_question(analysis)
+        if question:
             await asyncio.to_thread(
                 STATE_MANAGER.update_session,
                 chat_id,
@@ -1759,7 +1765,7 @@ async def _handle_clarification(update, chat_id, text, username, session):
                 round_num,
                 analysis,
             )
-            await update.message.reply_text(f"❓ {_escape_md(_clip(missing[0], PREVIEW_TEXT_CHARS))}")
+            await update.message.reply_text(f"❓ {_escape_md(_clip(question, PREVIEW_TEXT_CHARS))}")
         else:
             await _show_preview(update, chat_id, analysis, username, original, collected, False, round_num)
 
@@ -1775,7 +1781,7 @@ async def _process_request(update, chat_id, text, username, collected_answers):
     logger.info(f"ai_analysis_completed confidence={analysis.get('confidence', 0)}")
 
     confidence    = _safe_confidence(analysis)
-    should_reject = analysis.get("should_reject", False)
+    should_reject = parse_llm_boolean(analysis.get("should_reject"))
 
     if should_reject:
         await asyncio.to_thread(
@@ -1787,8 +1793,8 @@ async def _process_request(update, chat_id, text, username, collected_answers):
         return
 
     if confidence < CONFIG.CONFIDENCE_THRESHOLD:
-        missing = analysis.get("missing_info", [])
-        if missing:
+        question = _next_question(analysis)
+        if question:
             await asyncio.to_thread(
                 STATE_MANAGER.update_session,
                 chat_id,
@@ -1797,7 +1803,7 @@ async def _process_request(update, chat_id, text, username, collected_answers):
                 1,
                 analysis,
             )
-            await update.message.reply_text(f"❓ {_escape_md(_clip(missing[0], PREVIEW_TEXT_CHARS))}")
+            await update.message.reply_text(f"❓ {_escape_md(_clip(question, PREVIEW_TEXT_CHARS))}")
             return
 
     await _show_preview(update, chat_id, analysis, username, text, collected_answers, False, 1)

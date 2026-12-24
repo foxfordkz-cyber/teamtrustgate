@@ -1,4 +1,4 @@
-"""Helpers for parsing loosely formatted LLM numeric fields."""
+"""Helpers for parsing loosely formatted LLM fields."""
 
 import math
 import re
@@ -21,3 +21,27 @@ def parse_llm_number(value: Any, default: float = 0.0) -> float:
         return default
 
     return number if math.isfinite(number) else default
+
+
+def parse_llm_boolean(value: Any) -> bool:
+    """
+    Безопасно преобразует значение в bool.
+
+    Важно: обычный bool("false") возвращает True,
+    поэтому строки необходимо обрабатывать отдельно.
+    """
+    if isinstance(value, bool):
+        return value
+
+    if isinstance(value, str):
+        return value.strip().lower() in {
+            "true",
+            "1",
+            "yes",
+            "да",
+        }
+
+    if isinstance(value, (int, float)):
+        return value != 0
+
+    return False
