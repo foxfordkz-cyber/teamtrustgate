@@ -19,7 +19,12 @@ from demo.model import ModelServer
 from demo.scenarios import BACKLOG, SCENARIOS
 from llm_adapter import OpenAIProvider
 from scorer import Scorer
-from state_manager import StateManager
+from state_manager import (
+    DEDUP_PENDING,
+    PREVIEW_PENDING,
+    RAW_DRAFT_PENDING,
+    StateManager,
+)
 
 COMMANDS = ("start", "help", "cancel", "status", "list", "delete", "stats", "export", "debug")
 
@@ -37,11 +42,11 @@ Or play a script: {names}. Leave with q."""
 
 # What the person can do next, by the state that the bot saved for this chat.
 HINTS = {
-    None: "The dialogue is over. Type another request, the same one again, or q.",
+    None: "Type a new request, repeat the last one to see a duplicate, or leave with q.",
     "clarifying": "The bot asks for details. Type an answer.",
-    "awaiting_confirmation": "This is a preview. Jira has no issue yet. Press a button by its number.",
-    "awaiting_raw_confirmation": "This is a minimal draft. Press a button by its number.",
-    "awaiting_dedup_decision": "The duplicate check did not finish. Press a button by its number.",
+    PREVIEW_PENDING: "This is a preview. Jira has no issue yet. Press a button by its number.",
+    RAW_DRAFT_PENDING: "This is a minimal draft. Press a button by its number.",
+    DEDUP_PENDING: "The duplicate check did not finish. Press a button by its number.",
     "awaiting_comment": "Type the text of the comment.",
 }
 
@@ -78,14 +83,15 @@ async def offline_bot():
         jira.backlog = list(BACKLOG)
         with (
             mock.patch.multiple(
-                bot, STATE_MANAGER=state, llm=llm, JIRA_CLIENT=client,
-                deduplicator=Deduplicator(llm), scorer=Scorer(llm),
+                bot, STATE_MANAGER=state, llm=llm, deduplicator=Deduplicator(llm), scorer=Scorer(llm)
             ),
             mock.patch("asyncio.sleep", lambda *_: real_sleep(0)),
         ):
             client._circuit._reset()
-            yield Harness(bot, state, ModelServer(http, llm.base_url), jira, FakeTelegram(), dedup=None)
-            await client.close()
+            try:
+                yield Harness(bot, state, ModelServer(http, llm.base_url), jira, FakeTelegram(), dedup=None)
+            finally:
+                await client.close()
         gc.collect()  # closes SQLite handles, which Windows needs before the delete
 
 

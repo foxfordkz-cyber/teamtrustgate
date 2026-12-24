@@ -47,7 +47,7 @@ def blocks(output: str) -> list[tuple[str, float, list[str]]]:
         elif line.startswith("The issue that"):
             result[-1] = (*result[-1][:1], 3.0, result[-1][2])
             result.append(("jira", 5.0, [line]))
-        elif line.startswith(("[Offline", "This is a", "The bot asks", "The dialogue", "The demo is")):
+        elif line.startswith(("[Offline", "This is a", "The bot asks", "Type a new", "The demo is")):
             if result[-1][0] != "note":
                 result.append(("note", 4.5, []))
             result[-1][2].append(line)

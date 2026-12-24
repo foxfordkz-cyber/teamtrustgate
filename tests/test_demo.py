@@ -1,6 +1,7 @@
 """The demo runs as the README says, keeps its scripts true and never opens a connection."""
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -98,6 +99,25 @@ def test_dialogue_in_a_terminal():
 def test_end_of_input_leaves_the_demo():
     result = run("-m", "demo", typed=[])
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot send Ctrl+C to one process")
+def test_one_ctrl_c_leaves_the_demo():
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-m", "demo"], cwd=ROOT, encoding="utf-8",
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        shown = ""
+        while not shown.endswith("you> "):
+            shown += process.stdout.read(1)
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=30) == 0
+        assert "Stopped. Nothing was sent anywhere." in process.stdout.read()
+        assert process.stderr.read() == ""
+    finally:
+        process.kill()
+        process.communicate()
 
 
 @pytest.mark.parametrize("host", ["192.0.2.1", "jira.invalid"])

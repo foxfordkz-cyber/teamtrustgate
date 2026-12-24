@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import os
+import signal
 import sys
 
 # Set before bot.py is imported, so a real .env or exported keys are never used.
@@ -46,6 +47,11 @@ def read(prompt: str) -> str | None:
     return text
 
 
+def stop(*_) -> None:
+    """Ctrl+C. The handler of asyncio.run would wait until input() returns."""
+    raise KeyboardInterrupt
+
+
 def main() -> int:
     for stream in (sys.stdin, sys.stdout):
         stream.reconfigure(encoding="utf-8", errors="replace")
@@ -60,6 +66,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m demo", description=app.INTRO)
     parser.add_argument("script", nargs="?", choices=app.SCENARIOS, help="play a script and exit")
     script = parser.parse_args().script
+    signal.signal(signal.SIGINT, stop)
     print(app.INTRO)
     try:
         asyncio.run(app.play(script) if script else app.chat(read))
