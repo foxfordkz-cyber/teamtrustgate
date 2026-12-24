@@ -4,6 +4,35 @@ TeamTrustGate turns customer requests from Telegram into Jira Cloud stories. A s
 
 The bot's messages are in Russian.
 
+## Try it without Telegram, Jira or a model key
+
+![A run of python -m demo in a terminal: a request, a question from the bot, a preview, a confirmation and the Jira issue](docs/demo.svg)
+
+You need Python 3.11 or 3.12.
+
+```sh
+git clone https://github.com/foxfordkz-cyber/teamtrustgate
+cd teamtrustgate
+python -m pip install -r requirements-dev.txt
+python -m demo
+```
+
+Type a customer request and press the bot's buttons by number. After you confirm the preview, the demo prints the issue that Jira would receive. Type the same request again and the bot finds that issue as a duplicate. Nothing is sent anywhere: the demo puts placeholders in place of the keys and addresses from your environment or `.env`, keeps its database in a temporary folder and refuses outside connections.
+
+- **What runs:** the message, button and command handlers of `bot.py`, the prompts, the OpenAI provider's parsing and retries, duplicate search, scoring, the Jira client and SQLite.
+- **What is replaced:** Telegram's message objects and the HTTP answers of Jira and the model. [Word rules](demo/model.py) stand in for the model, so the demo shows the steps and not how well a model understands a request.
+
+Four scripts show the main cases without typing:
+
+```sh
+python -m demo normal
+python -m demo duplicate
+python -m demo model-failure
+python -m demo double-confirmation
+```
+
+[The tests](tests/test_demo.py) play the same scripts and check what Jira received after every step. They also compare the recording above with a new run. `python -m demo.record` makes the recording again.
+
 For example, a request to export invoices as CSV should match an existing CSV export request. A request for PDF invoices calls for a different format. The [deduplication prompt](prompts/dedup_batch.md) asks the model to compare the object, action and format. Python checks each proposed issue key against the Jira results.
 
 ## What a conversation looks like
@@ -60,6 +89,7 @@ The request and the model's answers below are sample data. Every bot line is wha
 3. [deduplicator.py](deduplicator.py) compares open issues in batches. Word overlap only gives a hint when the model did not answer.
 4. [scorer.py](scorer.py) uses [parse_utils.py](parse_utils.py) to read numeric fields, computes a modified RICE score and maps it to Jira priority.
 5. [jira_client.py](jira_client.py) handles asynchronous Jira requests. [state_manager.py](state_manager.py) stores conversations, ticket ownership, failures and alerts in SQLite.
+6. [demo/](demo/) runs the bot in a terminal. The tests use [its fakes](demo/fakes.py) for Telegram, Jira and the model.
 
 ## Local checks
 

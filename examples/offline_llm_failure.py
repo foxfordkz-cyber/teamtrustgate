@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 os.chdir(ROOT)  # prompts/ is read relative to the working directory
-sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+sys.path.insert(0, str(ROOT))
 
 DB_DIR = tempfile.TemporaryDirectory()
 os.environ.update(
@@ -30,9 +30,8 @@ os.environ.update(
     DB_PATH=str(Path(DB_DIR.name) / "demo.sqlite3"),
 )
 
-from fakes import install  # noqa: E402
-
 import bot  # noqa: E402
+from demo.fakes import install  # noqa: E402
 from state_manager import StateManager  # noqa: E402
 
 

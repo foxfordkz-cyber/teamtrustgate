@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 os.chdir(ROOT)  # prompts/ is read relative to the working directory
-sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+sys.path.insert(0, str(ROOT))
 
 DB_DIR = tempfile.TemporaryDirectory()
 os.environ.update(
@@ -22,10 +22,9 @@ os.environ.update(
     ADMIN_USERNAMES="", LOG_LEVEL="ERROR", DB_PATH=str(Path(DB_DIR.name) / "demo.sqlite3"),
 )
 
-from fakes import FakeJira, install  # noqa: E402
-
 import bot  # noqa: E402
 import deduplicator  # noqa: E402
+from demo.fakes import FakeJira, install  # noqa: E402
 from state_manager import StateManager  # noqa: E402
 
 # 16 synthetic issues, newest first: batch 1 holds TT-16..TT-2, batch 2 holds TT-1.
