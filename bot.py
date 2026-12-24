@@ -46,6 +46,8 @@ logging.basicConfig(
     level=getattr(logging, CONFIG.LOG_LEVEL),
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
+# На уровне INFO httpx пишет адрес каждого запроса, а в адресе Telegram есть токен бота.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("teamtrustgate")
 
 # ── Init ──────────────────────────────────────────────────────────────────

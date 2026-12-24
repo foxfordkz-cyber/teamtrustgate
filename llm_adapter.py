@@ -118,9 +118,8 @@ class LLMProvider(ABC):
         start = text.find("{")
 
         if start == -1:
-            raise ValueError(
-                f"JSON не найден в ответе LLM: {text[:200]}"
-            )
+            # Без текста ответа: ошибка попадает в лог, а в ответе данные клиента.
+            raise ValueError(f"JSON не найден в ответе LLM ({len(text)} символов)")
 
         # Если закрывающая скобка есть — берём объект целиком.
         # Если ответ обрезан — берём текст от первой {
@@ -145,7 +144,7 @@ class LLMProvider(ABC):
             except json.JSONDecodeError:
                 continue
 
-        raise ValueError(f"Не удалось распарсить JSON из ответа LLM: {text[:200]}")
+        raise ValueError(f"Не удалось распарсить JSON из ответа LLM ({len(text)} символов)")
 
     async def _call_with_retry(self, call_func, *args, **kwargs) -> str:
         """
@@ -338,12 +337,14 @@ class GeminiProvider(LLMProvider):
             }
             if system_prompt:
                 payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
-            url = f"{self.base_url}?key={self.api_key}"
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=CONFIG.LLM_TIMEOUT)
             ) as session:
+                # Ключ в заголовке: адрес запроса попадает в тексты ошибок aiohttp и в лог.
                 async with session.post(
-                    url, json=payload, headers={"Content-Type": "application/json"}
+                    self.base_url,
+                    json=payload,
+                    headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
                 ) as resp:
                     if resp.status != 200:
                         text = await resp.text()
