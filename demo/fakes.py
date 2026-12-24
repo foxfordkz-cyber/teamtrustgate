@@ -265,6 +265,7 @@ class JiraServer:
     Applies Jira's field limits. ``lose_responses`` commits that many creates and
     then times out. ``crash`` commits one and kills the bot. ``index_lag`` hides
     created issues from search, as Jira does for a moment after a write.
+    ``statuses`` holds the issues that somebody moved from "To Do".
     """
 
     URL = "https://jira.invalid"
@@ -278,6 +279,7 @@ class JiraServer:
         self.crash = False
         self.index_lag = False
         self.comment_status = 201
+        self.statuses: dict[str, str] = {}
         http.post(f"{self.URL}/rest/api/2/issue", callback=self._create, repeat=True)
         http.post(f"{self.URL}/rest/api/3/search/jql", callback=self._search, repeat=True)
         http.post(
@@ -333,7 +335,8 @@ class JiraServer:
 
     def _read(self, key):
         issue = self.issues[key]
-        shown = {"status": {"name": "To Do"}, "summary": issue["summary"], "priority": issue["priority"]}
+        status = {"name": self.statuses.get(key, "To Do")}
+        shown = {"status": status, "summary": issue["summary"], "priority": issue["priority"]}
         return {"key": key, "fields": shown}
 
     def _get(self, url, **_):

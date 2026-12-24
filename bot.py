@@ -741,8 +741,9 @@ async def _poll_status_changes(
                 "отклонено",
             ):
                 await asyncio.to_thread(
-                    STATE_MANAGER.untrack_ticket,
+                    STATE_MANAGER.close_ticket,
                     issue_key,
+                    current_status,
                 )
             else:
                 await asyncio.to_thread(
