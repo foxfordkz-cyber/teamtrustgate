@@ -45,6 +45,12 @@ def refuse_outside_connections(event: str, args: tuple) -> None:
         raise OSError(f"the offline demo refused a connection to {host}")
 
 
+def run(coroutine) -> None:
+    """asyncio.run, but the default loop on Windows would connect without telling the audit hook."""
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(coroutine)
+
+
 def read(prompt: str) -> str | None:
     try:
         text = input(prompt).strip()
@@ -57,7 +63,7 @@ def read(prompt: str) -> str | None:
 
 
 def stop(*_) -> None:
-    """Ctrl+C. The handler of asyncio.run would wait until input() returns."""
+    """Ctrl+C. asyncio's own handler would wait until input() returns."""
     raise KeyboardInterrupt
 
 
@@ -75,7 +81,7 @@ def main() -> int:
     try:
         from demo import app
 
-        asyncio.run(app.play(script) if script else app.chat(read))
+        run(app.play(script) if script else app.chat(read))
     except ModuleNotFoundError as error:
         print(f"{error.name} is not installed. Run: python -m pip install -r requirements-dev.txt")
         return 1

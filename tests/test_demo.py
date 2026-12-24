@@ -121,10 +121,12 @@ def test_one_ctrl_c_leaves_the_demo():
 
 
 @pytest.mark.parametrize("host", ["192.0.2.1", "jira.invalid"])
-def test_outside_connection_is_refused(host):
+@pytest.mark.parametrize("connect", ["socket.create_connection((host, 443), 1)",
+                                     "run(asyncio.wait_for(asyncio.open_connection(host, 443), 1))"])
+def test_outside_connection_is_refused(host, connect):
     result = run("-c", (
-        "import socket, sys; from demo.__main__ import refuse_outside_connections as refuse;"
-        f"sys.addaudithook(refuse); socket.create_connection(('{host}', 443), 1)"
+        "import asyncio, socket, sys; from demo.__main__ import refuse_outside_connections, run;"
+        f"sys.addaudithook(refuse_outside_connections); host = '{host}'; {connect}"
     ))
     assert f"the offline demo refused a connection to {host}" in result.stderr
 
