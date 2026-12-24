@@ -13,6 +13,8 @@ You need Python 3.11 or 3.12.
 ```sh
 git clone https://github.com/foxfordkz-cyber/teamtrustgate
 cd teamtrustgate
+python -m venv .venv
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
 python -m pip install -r requirements-dev.txt
 python -m demo
 ```

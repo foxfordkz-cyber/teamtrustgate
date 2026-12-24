@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 os.chdir(ROOT)  # prompts/ is read relative to the working directory
 sys.path.insert(0, str(ROOT))
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # a Windows pipe cannot encode the bot's messages
 
 DB_DIR = tempfile.TemporaryDirectory()
 os.environ.update(
