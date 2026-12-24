@@ -86,11 +86,6 @@ class StateManager:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
             if "draft_id" not in columns:
                 conn.execute("ALTER TABLE sessions ADD COLUMN draft_id TEXT")
-            if "user_id" not in columns:
-                conn.execute("ALTER TABLE sessions ADD COLUMN user_id INTEGER")
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(tracked_tickets)")}
-            if "closed_at" not in columns:
-                conn.execute("ALTER TABLE tracked_tickets ADD COLUMN closed_at TEXT")
             conn.commit()
 
     def _transaction(self):
@@ -118,19 +113,16 @@ class StateManager:
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
                 "draft_id": row["draft_id"],
-                "user_id": row["user_id"],
             }
 
-    def create_session(self, chat_id: int, original_message: str, user_id: Optional[int] = None):
-        """``user_id`` is the author. A group chat has one session for all its members."""
+    def create_session(self, chat_id: int, original_message: str):
         now = datetime.now(timezone.utc).isoformat()
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """INSERT OR REPLACE INTO sessions
-                (chat_id, state, original_message, collected_answers, round, analysis_json,
-                 created_at, updated_at, user_id)
-                VALUES (?, 'analyzing', ?, '[]', 0, NULL, ?, ?, ?)""",
-                (chat_id, original_message, now, now, user_id)
+                (chat_id, state, original_message, collected_answers, round, analysis_json, created_at, updated_at)
+                VALUES (?, 'analyzing', ?, '[]', 0, NULL, ?, ?)""",
+                (chat_id, original_message, now, now)
             )
             conn.commit()
 
@@ -440,10 +432,9 @@ class StateManager:
         ]
 
     def get_tracked_tickets(self) -> List[Dict[str, Any]]:
-        """Open tickets, whose status the bot still polls."""
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
-            rows = conn.execute("SELECT * FROM tracked_tickets WHERE closed_at IS NULL").fetchall()
+            rows = conn.execute("SELECT * FROM tracked_tickets").fetchall()
             return [
                 {
                     "issue_key": r["issue_key"],
@@ -463,19 +454,7 @@ class StateManager:
             )
             conn.commit()
 
-    def close_ticket(self, issue_key: str, status: str):
-        """Stop polling a finished ticket. Its owner, /list and the statistics still need the row."""
-        now = datetime.now(timezone.utc).isoformat()
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
-                "UPDATE tracked_tickets SET last_status=?, updated_at=?, closed_at=? WHERE issue_key=?",
-                (status, now, now, issue_key),
-            )
-            conn.execute("DELETE FROM sent_alerts WHERE issue_key = ?", (issue_key,))
-            conn.commit()
-
     def untrack_ticket(self, issue_key: str):
-        """Forget a ticket that no longer exists in Jira."""
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("DELETE FROM tracked_tickets WHERE issue_key = ?", (issue_key,))
             conn.execute("DELETE FROM sent_alerts WHERE issue_key = ?", (issue_key,))

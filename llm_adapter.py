@@ -27,20 +27,11 @@ def _build_candidates_list(candidates: list) -> str:
 
 
 def _fill_template(template: str, **kwargs) -> str:
-    """
-    Заменяет плейсхолдеры {KEY} в шаблоне промпта за один проход.
-
-    Значения приходят от клиента и из Jira, поэтому остаются данными:
-    {PRODUCT_STRATEGY} внутри сообщения не раскрывается, а ``` не закрывает
-    блок, в который шаблон помещает значение.
-    """
-    def value(match: re.Match) -> str:
-        if match[1] not in kwargs:
-            return match[0]
-        filled = kwargs[match[1]]
-        return "" if filled is None else str(filled).replace("```", "'''")
-
-    return re.sub(r"\{([A-Z_]+)\}", value, template)
+    """Заменяет плейсхолдеры {KEY} в шаблоне промпта."""
+    result = template
+    for key, value in kwargs.items():
+        result = result.replace(f"{{{key}}}", str(value) if value is not None else "")
+    return result
 
 
 # ── Абстрактный базовый класс ─────────────────────────────────────────────
@@ -127,8 +118,9 @@ class LLMProvider(ABC):
         start = text.find("{")
 
         if start == -1:
-            # Без текста ответа: ошибка попадает в лог, а в ответе данные клиента.
-            raise ValueError(f"JSON не найден в ответе LLM ({len(text)} символов)")
+            raise ValueError(
+                f"JSON не найден в ответе LLM: {text[:200]}"
+            )
 
         # Если закрывающая скобка есть — берём объект целиком.
         # Если ответ обрезан — берём текст от первой {
@@ -153,7 +145,7 @@ class LLMProvider(ABC):
             except json.JSONDecodeError:
                 continue
 
-        raise ValueError(f"Не удалось распарсить JSON из ответа LLM ({len(text)} символов)")
+        raise ValueError(f"Не удалось распарсить JSON из ответа LLM: {text[:200]}")
 
     async def _call_with_retry(self, call_func, *args, **kwargs) -> str:
         """
@@ -346,14 +338,12 @@ class GeminiProvider(LLMProvider):
             }
             if system_prompt:
                 payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+            url = f"{self.base_url}?key={self.api_key}"
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=CONFIG.LLM_TIMEOUT)
             ) as session:
-                # Ключ в заголовке: адрес запроса попадает в тексты ошибок aiohttp и в лог.
                 async with session.post(
-                    self.base_url,
-                    json=payload,
-                    headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
+                    url, json=payload, headers={"Content-Type": "application/json"}
                 ) as resp:
                     if resp.status != 200:
                         text = await resp.text()
