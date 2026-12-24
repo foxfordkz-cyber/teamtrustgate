@@ -130,7 +130,7 @@ If scoring fails, the bot estimates priority from the extracted fields.
 
 **A lost response is not retried blindly.** Jira can create an issue and still fail to answer in time. The bot sends one create request per confirmation and labels the issue `ttg-draft-<id>`. If the attempt was not confirmed, the bot keeps the draft and says so. The next confirmation first looks for that label and reuses a match. If the search fails, nothing is created. Jira search can lag behind writes, so a duplicate is still possible. Failed attempts are recorded in SQLite.
 
-**The request text is kept as written.** It goes into a `{noformat}` block, so Jira does not read it as markup or notify people mentioned in it. The summary is cut to 255 characters and the request text to 30,000. The Telegram preview shows the first 1,500.
+**The request text is kept as written**, together with the rep's answers to the bot's questions. It goes into a `{noformat}` block, so Jira does not read it as markup or notify people mentioned in it. The summary is cut to 255 characters and the request text to 30,000, or less if the other fields of the issue are long. The Telegram preview shows the first 1,500.
 
 Two scripts show these cases without network access or credentials: `python examples/offline_llm_failure.py` and `python examples/offline_dedup_partial.py`.
 

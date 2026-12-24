@@ -234,10 +234,13 @@ def _dedup_decision_keyboard(token: str, suggestion_key: str | None) -> InlineKe
     return InlineKeyboardMarkup(rows)
 
 # ── Helpers ───────────────────────────────────────────────────────────────
+def _units(text: str) -> bytes:
+    return text.encode("utf-16-le", "surrogatepass")
+
 def _clip(text: object, limit: int) -> str:
     """Обрезает до limit единиц UTF-16: эмодзи считается за две, как в Jira."""
     text = "" if text is None else str(text)
-    units = text.encode("utf-16-le", "surrogatepass")
+    units = _units(text)
     if len(units) <= limit * 2:
         return text
     return units[: (limit - 1) * 2].decode("utf-16-le", "ignore") + "…"
@@ -250,16 +253,19 @@ def _jira_inline(text: object) -> str:
     """Поле внутри вики-разметки Jira: без макросов {…}, ссылок и упоминаний […]."""
     return re.sub(r"([{}\[\]])", r"\\\1", _one_line(text, JIRA_FIELD_CHARS))
 
-def _jira_block(text: str) -> str:
+def _jira_block(text: str, limit: int = JIRA_TEXT_CHARS) -> str:
     """
     Текст пользователя дословно. Вне {noformat} Jira разбирает его как
     вики-разметку: теряет символы, уведомляет упомянутых и скрывает макросы.
     """
-    safe = re.sub(r"\{(noformat[^}]*)\}", r"(\1)", _clip(text, JIRA_TEXT_CHARS), flags=re.IGNORECASE)
+    safe = re.sub(r"\{(noformat[^}]*)\}", r"(\1)", _clip(text, limit), flags=re.IGNORECASE)
     return f"{{noformat}}\n{safe}\n{{noformat}}"
 
-def _repeat_request_comment(username: str, raw_text: str) -> str:
-    return f"Дополнительное обращение от @{_jira_inline(username)}:\n{_jira_block(raw_text)}"
+def _repeat_request_comment(ctx: dict) -> str:
+    return (
+        f"Дополнительное обращение от @{_jira_inline(ctx.get('username', ''))}:\n"
+        f"{_jira_block(_whole_request(ctx))}"
+    )
 
 def _error_kind(error: BaseException) -> str:
     """Тип ошибки и HTTP-статус Jira. Текст ошибки может содержать запрос или ключ."""
@@ -278,6 +284,10 @@ def _raw_request_text(original: str, collected: list) -> str:
     if not collected:
         return original
     return f"Оригинальный запрос: {original}\nУточнения: " + " | ".join(collected)
+
+def _whole_request(ctx: dict) -> str:
+    """Запрос вместе с ответами на вопросы бота. В старых черновиках ответов нет."""
+    return _raw_request_text(ctx.get("raw_text", ""), ctx.get("collected_answers") or [])
 
 def _raw_summary(original: str) -> str:
     return f"[RAW] {_one_line(original, 200) or 'Sales request'}"
@@ -341,7 +351,7 @@ def _ticket_fields(kind: str, draft: dict) -> dict:
     return {
         "summary": _one_line(analysis.get("problem_statement"), JIRA_SUMMARY_CHARS) or "Sales request",
         "description": _build_jira_description(
-            analysis, scoring, draft.get("raw_text", ""), draft.get("username", "")
+            analysis, scoring, _whole_request(draft), draft.get("username", "")
         ),
         "priority": scoring.get("priority", "Low"),
         "labels": labels,
@@ -414,17 +424,21 @@ async def _clear_markup(message) -> None:
 def _build_jira_description(analysis: dict, scoring: dict, raw_text: str, requested_by: str) -> str:
     deadline = _parse_deadline(analysis)
     deadline_line = f"*Срок исполнения:* {deadline}\n" if deadline else ""
-    return (
+    fields = (
         f"*Проблема:* {_jira_inline(analysis.get('problem_statement', ''))}\n"
         f"*Контекст клиента:* {_jira_inline(analysis.get('client_context', ''))}\n"
         f"*Потенциальный ROI:* {_jira_inline(analysis.get('revenue_at_risk', 0))}/10\n"
         f"*Охват:* {_jira_inline(analysis.get('reach', 'unknown'))}\n"
         f"{deadline_line}"
         f"*Инициатор:* {_jira_inline(requested_by)}\n"
-        f"*Оригинальный запрос:*\n{_jira_block(raw_text)}\n\n"
+    )
+    score = (
         f"*AI-скоринг:* {scoring.get('total_score', 0)} ({scoring.get('priority', 'Low')})\n"
         f"*Обоснование:* {_jira_inline(scoring.get('justification', ''))}"
     )
+    # Запрос с длинными ответами не должен вытолкнуть описание за предел Jira.
+    room = JIRA_TEXT_CHARS - len(_units(fields + score)) // 2
+    return f"{fields}*Оригинальный запрос:*\n{_jira_block(raw_text, room)}\n\n{score}"
 
 def _safe_confidence(analysis: dict) -> float:
     return parse_llm_number(analysis.get("confidence", 0))
@@ -1842,7 +1856,7 @@ async def _check_duplicates(message, chat_id, ctx):
         dup = result.match
         try:
             await JIRA_CLIENT.add_comment(
-                dup["key"], _repeat_request_comment(ctx["username"], ctx["raw_text"]), retries=1
+                dup["key"], _repeat_request_comment(ctx), retries=1
             )
         except Exception as error:
             logger.warning(
@@ -1994,11 +2008,7 @@ async def _link_to_suggestion(message, chat_id, token, payload):
     """Один комментарий по явному решению пользователя, без автоповтора."""
     key = payload["suggestion_key"]
     try:
-        await JIRA_CLIENT.add_comment(
-            key,
-            _repeat_request_comment(payload.get("username", ""), payload.get("raw_text", "")),
-            retries=1,
-        )
+        await JIRA_CLIENT.add_comment(key, _repeat_request_comment(payload), retries=1)
     except Exception as error:
         logger.warning(
             "dedup_link_error chat_id=%s key=%s error=%s", chat_id, key, _error_kind(error)
@@ -2027,6 +2037,7 @@ async def _score_and_preview(message, chat_id, ctx):
         "owner_id": ctx["owner_id"],
         "username": ctx["username"],
         "raw_text": ctx["raw_text"],
+        "collected_answers": ctx["collected_answers"],
         "analysis": analysis,
         "scoring":  scoring,
         "forced":   ctx["forced"],
@@ -2207,7 +2218,7 @@ async def _create_from_draft(message, chat_id, kind, draft_id, draft, username):
             STATE_MANAGER.save_failed_request,
             chat_id,
             username,
-            draft.get("raw_text", ""),
+            _whole_request(draft),
             draft.get("analysis"),
             error_kind if kind == "raw" else f"{error_kind}: {str(error)[:500]}",
         )
