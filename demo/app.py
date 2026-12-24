@@ -28,13 +28,6 @@ from state_manager import (
 
 COMMANDS = ("start", "help", "cancel", "status", "list", "delete", "stats", "export", "debug")
 
-INTRO = """\
-TeamTrustGate, offline demo. Nothing is sent anywhere.
-This runs the handlers of bot.py. Telegram, Jira and the model are replaced inside this
-process, and outside connections are refused. Simple word rules answer instead of the
-model, so a preview repeats your own words. The bot writes in Russian, the notes are in
-English."""
-
 MENU = """\
 Type a customer request in any language, for example:
   Клиент Acme просит экспорт накладных в CSV

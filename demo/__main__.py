@@ -5,6 +5,15 @@ import os
 import signal
 import sys
 
+from demo.scenarios import SCENARIOS
+
+INTRO = """\
+TeamTrustGate, offline demo. Nothing is sent anywhere.
+This runs the handlers of bot.py. Telegram, Jira and the model are replaced inside this
+process, and outside connections are refused. Simple word rules answer instead of the
+model, so a preview repeats your own words. The bot writes in Russian, the notes are in
+English."""
+
 # Set before bot.py is imported, so a real .env or exported keys are never used.
 OFFLINE = {
     "TELEGRAM_TOKEN": "offline",
@@ -55,21 +64,21 @@ def stop(*_) -> None:
 def main() -> int:
     for stream in (sys.stdin, sys.stdout):
         stream.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(prog="python -m demo", description=INTRO)
+    parser.add_argument("script", nargs="?", choices=SCENARIOS, help="play a script and exit")
+    script = parser.parse_args().script
+
     os.environ.update(OFFLINE)
     sys.addaudithook(refuse_outside_connections)
+    signal.signal(signal.SIGINT, stop)
+    print(INTRO, flush=True)  # importing the bot takes a few seconds
     try:
         from demo import app
+
+        asyncio.run(app.play(script) if script else app.chat(read))
     except ModuleNotFoundError as error:
         print(f"{error.name} is not installed. Run: python -m pip install -r requirements-dev.txt")
         return 1
-
-    parser = argparse.ArgumentParser(prog="python -m demo", description=app.INTRO)
-    parser.add_argument("script", nargs="?", choices=app.SCENARIOS, help="play a script and exit")
-    script = parser.parse_args().script
-    signal.signal(signal.SIGINT, stop)
-    print(app.INTRO)
-    try:
-        asyncio.run(app.play(script) if script else app.chat(read))
     except KeyboardInterrupt:
         print("\nStopped. Nothing was sent anywhere.")
     return 0
