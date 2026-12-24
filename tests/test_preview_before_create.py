@@ -8,7 +8,8 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from fakes import Crash, telegram_visible_text
+
+from demo.fakes import Crash, telegram_visible_text
 
 REQUEST = "Клиенту Acme нужна выгрузка оплаченных счетов в CSV"
 ANALYSIS = {

@@ -1,0 +1,72 @@
+"""``python -m demo``: talk to the bot without Telegram, Jira or a model key."""
+import argparse
+import asyncio
+import os
+import sys
+
+# Set before bot.py is imported, so a real .env or exported keys are never used.
+OFFLINE = {
+    "TELEGRAM_TOKEN": "offline",
+    "LLM_PROVIDER": "openai",
+    "LLM_API_KEY": "offline",
+    "DEEPSEEK_API_KEY": "",
+    "JIRA_URL": "https://jira.invalid",
+    "JIRA_EMAIL": "offline@example.invalid",
+    "JIRA_API_TOKEN": "offline",
+    "JIRA_PROJECT_KEY": "TT",
+    "PRODUCT_STRATEGY": "",
+    "ALLOWED_USERNAMES": "",
+    "ADMIN_USERNAMES": "",
+    "DB_PATH": ":memory:",
+    "LOG_LEVEL": "CRITICAL",
+}
+LOCAL = ("127.0.0.1", "::1", "localhost")
+
+
+def refuse_outside_connections(event: str, args: tuple) -> None:
+    """Audit hook. The fakes need no network, so an outside address means a mistake: stop it."""
+    if event == "socket.getaddrinfo":
+        host = args[0]
+    elif event in ("socket.connect", "socket.sendto") and isinstance(args[1], tuple):
+        host = args[1][0]
+    else:
+        return
+    if host not in LOCAL:
+        raise OSError(f"the offline demo refused a connection to {host}")
+
+
+def read(prompt: str) -> str | None:
+    try:
+        text = input(prompt).strip()
+    except EOFError:
+        print()
+        return None
+    if not sys.stdin.isatty():
+        print(text)  # piped input is not echoed by the terminal
+    return text
+
+
+def main() -> int:
+    for stream in (sys.stdin, sys.stdout):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    os.environ.update(OFFLINE)
+    sys.addaudithook(refuse_outside_connections)
+    try:
+        from demo import app
+    except ModuleNotFoundError as error:
+        print(f"{error.name} is not installed. Run: python -m pip install -r requirements-dev.txt")
+        return 1
+
+    parser = argparse.ArgumentParser(prog="python -m demo", description=app.INTRO)
+    parser.add_argument("script", nargs="?", choices=app.SCENARIOS, help="play a script and exit")
+    script = parser.parse_args().script
+    print(app.INTRO)
+    try:
+        asyncio.run(app.play(script) if script else app.chat(read))
+    except KeyboardInterrupt:
+        print("\nStopped. Nothing was sent anywhere.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

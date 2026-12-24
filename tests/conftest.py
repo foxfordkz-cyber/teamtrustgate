@@ -58,9 +58,8 @@ def harness(http, tmp_path, monkeypatch):
 
     ``http`` intercepts aiohttp, so a call that escapes the fakes fails fast.
     """
-    from fakes import install
-
     import bot
+    from demo.fakes import install
     from state_manager import StateManager
 
     for name in ("STATE_MANAGER", "llm", "JIRA_CLIENT", "deduplicator", "scorer"):
@@ -75,11 +74,10 @@ async def live(http, llm, tmp_path, monkeypatch):
     Only Telegram, the model's extraction and scoring answers, and HTTP are fake.
     Uses nothing introduced by the preview fix, so the same tests run on older code.
     """
-    from fakes import FakeLLM, FakeTelegram, Harness, JiraServer
-
     import bot
     import jira_client
     from deduplicator import Deduplicator
+    from demo.fakes import FakeLLM, FakeTelegram, Harness, JiraServer
     from scorer import Scorer
     from state_manager import StateManager
 

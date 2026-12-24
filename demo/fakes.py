@@ -1,7 +1,7 @@
 """In-memory stand-ins for Telegram, the LLM provider and Jira.
 
-They record what the bot sends and never open a network connection, so tests
-and the offline example can drive bot handlers end to end.
+They record what the bot sends and never open a network connection, so tests,
+the demo and the examples can drive bot handlers end to end.
 """
 import asyncio
 import re
@@ -260,7 +260,7 @@ class Crash(BaseException):
 
 
 class JiraServer:
-    """Jira Cloud at the HTTP boundary, for tests that use the real JiraClient.
+    """Jira Cloud at the HTTP boundary, for the demo and tests with the real JiraClient.
 
     Applies Jira's field limits. ``lose_responses`` commits that many creates and
     then times out. ``crash`` commits one and kills the bot. ``index_lag`` hides
@@ -284,6 +284,9 @@ class JiraServer:
             re.compile(rf"^{re.escape(self.URL)}/rest/api/2/issue/[^/]+/comment$"),
             callback=self._comment,
             repeat=True,
+        )
+        http.get(
+            re.compile(rf"^{re.escape(self.URL)}/rest/api/2/issue/"), callback=self._get, repeat=True
         )
 
     def _create(self, _url, **kwargs):
@@ -311,7 +314,11 @@ class JiraServer:
         return CallbackResult(status=201, payload={"key": key})
 
     def _search(self, _url, **kwargs):
-        label = re.search(r'labels = "([^"]+)"', kwargs["json"]["jql"])
+        jql = kwargs["json"]["jql"]
+        if " key IN " in jql:
+            issues = [self._read(key) for key in self.issues if f'"{key}"' in jql]
+            return CallbackResult(status=200, payload={"issues": issues, "isLast": True})
+        label = re.search(r'labels = "([^"]+)"', jql)
         if label:
             found = [] if self.index_lag else [
                 (key, issue["summary"])
@@ -319,9 +326,21 @@ class JiraServer:
                 if label.group(1) in issue["labels"]
             ]
         else:
-            found = self.backlog
+            created = [(key, issue["summary"]) for key, issue in self.issues.items()]
+            found = created[::-1] + self.backlog
         issues = [{"key": key, "fields": {"summary": summary}} for key, summary in found]
         return CallbackResult(status=200, payload={"issues": issues, "isLast": True})
+
+    def _read(self, key):
+        issue = self.issues[key]
+        shown = {"status": {"name": "To Do"}, "summary": issue["summary"], "priority": issue["priority"]}
+        return {"key": key, "fields": shown}
+
+    def _get(self, url, **_):
+        key = str(url).split("?")[0].split("/")[-1]
+        if key not in self.issues:
+            return CallbackResult(status=404, payload={"errorMessages": ["Issue does not exist"]})
+        return CallbackResult(status=200, payload=self._read(key))
 
     def _comment(self, url, **kwargs):
         self.comments.append((str(url).split("/")[-2], kwargs["json"]["body"]))
