@@ -88,7 +88,7 @@ The path of the request in the recording above. It takes four model calls, one J
 
 1. `message_handler` checks the sender, saves the text in SQLite and asks the model for a problem statement, client, reach, risk, deadline and its confidence.
 2. The confidence is below 0.7, so the bot asks the model's question and repeats the call with the answer. After two answers it goes on in any case and marks the issue `insufficient-data` if the model is still unsure.
-3. `Deduplicator` reads the project's open issues of the last 90 days from Jira, at most 200, and asks the model about them in groups of 15. Keys that are not in the group are dropped.
+3. `Deduplicator` reads the project's open issues of the last 90 days from Jira, at most 200, and asks the model about them in groups of 15. Keys that are not in the group are dropped. If a key remains, the request becomes a comment on that issue and the path ends here.
 4. `Scorer` asks the model for four numbers. Python limits them, multiplies them and picks the priority.
 5. The bot saves the draft in SQLite and shows the preview. Up to here it has only read from Jira.
 6. The press on the button moves the draft from `awaiting_confirmation` to `creating_ticket` in one transaction. Then Jira receives one create request with the rep's text and the draft's label.

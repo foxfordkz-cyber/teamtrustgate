@@ -60,6 +60,16 @@ async def test_repeated_request_is_a_duplicate_of_the_created_issue():
         assert h.jira.create_calls == 1
 
 
+async def test_kazakh_request_reaches_jira_letter_by_letter():
+    text = "Қазпошта клиенті шот-фактураларды әр ай сайын CSV форматында жүктеуді сұрайды"
+    async with app.offline_bot() as h:
+        await h.say(text)
+        assert text in h.chat.sent[-1].visible
+        await h.tap("Создать тикет")
+        [issue] = h.jira.issues.values()
+        assert issue["summary"] == text and issue["description"].count(text) == 2
+
+
 async def test_every_button_and_command_of_the_rep_answers():
     async with app.offline_bot() as h:
         await h.say(REQUEST)
