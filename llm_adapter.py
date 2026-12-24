@@ -27,11 +27,20 @@ def _build_candidates_list(candidates: list) -> str:
 
 
 def _fill_template(template: str, **kwargs) -> str:
-    """Заменяет плейсхолдеры {KEY} в шаблоне промпта."""
-    result = template
-    for key, value in kwargs.items():
-        result = result.replace(f"{{{key}}}", str(value) if value is not None else "")
-    return result
+    """
+    Заменяет плейсхолдеры {KEY} в шаблоне промпта за один проход.
+
+    Значения приходят от клиента и из Jira, поэтому остаются данными:
+    {PRODUCT_STRATEGY} внутри сообщения не раскрывается, а ``` не закрывает
+    блок, в который шаблон помещает значение.
+    """
+    def value(match: re.Match) -> str:
+        if match[1] not in kwargs:
+            return match[0]
+        filled = kwargs[match[1]]
+        return "" if filled is None else str(filled).replace("```", "'''")
+
+    return re.sub(r"\{([A-Z_]+)\}", value, template)
 
 
 # ── Абстрактный базовый класс ─────────────────────────────────────────────
