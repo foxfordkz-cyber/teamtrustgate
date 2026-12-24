@@ -4,7 +4,7 @@ import logging
 from typing import Any, Dict
 
 from llm_adapter import LLMProvider
-from parse_utils import parse_llm_number
+from parse_utils import parse_llm_boolean, parse_llm_number
 
 logger = logging.getLogger("teamtrustgate")
 
@@ -83,33 +83,9 @@ def _map_priority(total_score: float) -> str:
     return "Low"
 
 
-def _parse_boolean(value: Any) -> bool:
-    """
-    Безопасно преобразует значение в bool.
-
-    Важно: обычный bool("false") возвращает True,
-    поэтому строки необходимо обрабатывать отдельно.
-    """
-    if isinstance(value, bool):
-        return value
-
-    if isinstance(value, str):
-        return value.strip().lower() in {
-            "true",
-            "1",
-            "yes",
-            "да",
-        }
-
-    if isinstance(value, (int, float)):
-        return value != 0
-
-    return False
-
-
 def _is_enterprise_risk(analysis: dict) -> bool:
     """Возвращает нормализованный Enterprise-флаг."""
-    return _parse_boolean(
+    return parse_llm_boolean(
         analysis.get("is_enterprise_risk", False)
     )
 

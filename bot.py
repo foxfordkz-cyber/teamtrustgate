@@ -30,7 +30,7 @@ from config import CONFIG, Config
 from deduplicator import BATCH_SIZE, INCOMPLETE, MATCH, Deduplicator, DedupResult
 from jira_client import JIRA_CLIENT
 from llm_adapter import get_llm_provider
-from parse_utils import parse_llm_number
+from parse_utils import parse_llm_boolean, parse_llm_number
 from scorer import Scorer
 from state_manager import (
     DEDUP_BUSY,
@@ -46,6 +46,8 @@ logging.basicConfig(
     level=getattr(logging, CONFIG.LOG_LEVEL),
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
+# На уровне INFO httpx пишет адрес каждого запроса, а в адресе Telegram есть токен бота.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("teamtrustgate")
 
 # ── Init ──────────────────────────────────────────────────────────────────
@@ -232,10 +234,13 @@ def _dedup_decision_keyboard(token: str, suggestion_key: str | None) -> InlineKe
     return InlineKeyboardMarkup(rows)
 
 # ── Helpers ───────────────────────────────────────────────────────────────
+def _units(text: str) -> bytes:
+    return text.encode("utf-16-le", "surrogatepass")
+
 def _clip(text: object, limit: int) -> str:
     """Обрезает до limit единиц UTF-16: эмодзи считается за две, как в Jira."""
     text = "" if text is None else str(text)
-    units = text.encode("utf-16-le", "surrogatepass")
+    units = _units(text)
     if len(units) <= limit * 2:
         return text
     return units[: (limit - 1) * 2].decode("utf-16-le", "ignore") + "…"
@@ -248,16 +253,19 @@ def _jira_inline(text: object) -> str:
     """Поле внутри вики-разметки Jira: без макросов {…}, ссылок и упоминаний […]."""
     return re.sub(r"([{}\[\]])", r"\\\1", _one_line(text, JIRA_FIELD_CHARS))
 
-def _jira_block(text: str) -> str:
+def _jira_block(text: str, limit: int = JIRA_TEXT_CHARS) -> str:
     """
     Текст пользователя дословно. Вне {noformat} Jira разбирает его как
     вики-разметку: теряет символы, уведомляет упомянутых и скрывает макросы.
     """
-    safe = re.sub(r"\{(noformat[^}]*)\}", r"(\1)", _clip(text, JIRA_TEXT_CHARS), flags=re.IGNORECASE)
+    safe = re.sub(r"\{(noformat[^}]*)\}", r"(\1)", _clip(text, limit), flags=re.IGNORECASE)
     return f"{{noformat}}\n{safe}\n{{noformat}}"
 
-def _repeat_request_comment(username: str, raw_text: str) -> str:
-    return f"Дополнительное обращение от @{_jira_inline(username)}:\n{_jira_block(raw_text)}"
+def _repeat_request_comment(ctx: dict) -> str:
+    return (
+        f"Дополнительное обращение от @{_jira_inline(ctx.get('username', ''))}:\n"
+        f"{_jira_block(_whole_request(ctx))}"
+    )
 
 def _error_kind(error: BaseException) -> str:
     """Тип ошибки и HTTP-статус Jira. Текст ошибки может содержать запрос или ключ."""
@@ -275,7 +283,11 @@ def _draft_claim_timeout() -> timedelta:
 def _raw_request_text(original: str, collected: list) -> str:
     if not collected:
         return original
-    return f"Оригинальный запрос: {original}\nУточнения: " + " | ".join(collected)
+    return f"{original}\nУточнения: " + " | ".join(collected)
+
+def _whole_request(ctx: dict) -> str:
+    """Запрос вместе с ответами на вопросы бота. В старых черновиках ответов нет."""
+    return _raw_request_text(ctx.get("raw_text", ""), ctx.get("collected_answers") or [])
 
 def _raw_summary(original: str) -> str:
     return f"[RAW] {_one_line(original, 200) or 'Sales request'}"
@@ -339,12 +351,16 @@ def _ticket_fields(kind: str, draft: dict) -> dict:
     return {
         "summary": _one_line(analysis.get("problem_statement"), JIRA_SUMMARY_CHARS) or "Sales request",
         "description": _build_jira_description(
-            analysis, scoring, draft.get("raw_text", ""), draft.get("username", "")
+            analysis, scoring, _whole_request(draft), draft.get("username", "")
         ),
         "priority": scoring.get("priority", "Low"),
         "labels": labels,
         "due_date": _parse_deadline(analysis),
     }
+
+def _is_foreign(session: dict | None, user) -> bool:
+    """Сессию начал другой участник группы. Старые сессии автора не хранят."""
+    return bool(session) and session["user_id"] not in (None, user.id)
 
 def _owns_draft(draft: dict, user, username: str) -> bool:
     if "owner_id" in draft:
@@ -412,20 +428,30 @@ async def _clear_markup(message) -> None:
 def _build_jira_description(analysis: dict, scoring: dict, raw_text: str, requested_by: str) -> str:
     deadline = _parse_deadline(analysis)
     deadline_line = f"*Срок исполнения:* {deadline}\n" if deadline else ""
-    return (
+    fields = (
         f"*Проблема:* {_jira_inline(analysis.get('problem_statement', ''))}\n"
         f"*Контекст клиента:* {_jira_inline(analysis.get('client_context', ''))}\n"
         f"*Потенциальный ROI:* {_jira_inline(analysis.get('revenue_at_risk', 0))}/10\n"
         f"*Охват:* {_jira_inline(analysis.get('reach', 'unknown'))}\n"
         f"{deadline_line}"
         f"*Инициатор:* {_jira_inline(requested_by)}\n"
-        f"*Оригинальный запрос:*\n{_jira_block(raw_text)}\n\n"
+    )
+    score = (
         f"*AI-скоринг:* {scoring.get('total_score', 0)} ({scoring.get('priority', 'Low')})\n"
         f"*Обоснование:* {_jira_inline(scoring.get('justification', ''))}"
     )
+    # Запрос с длинными ответами не должен вытолкнуть описание за предел Jira.
+    room = JIRA_TEXT_CHARS - len(_units(fields + score)) // 2
+    return f"{fields}*Оригинальный запрос:*\n{_jira_block(raw_text, room)}\n\n{score}"
 
 def _safe_confidence(analysis: dict) -> float:
     return parse_llm_number(analysis.get("confidence", 0))
+
+def _next_question(analysis: dict) -> str:
+    """Первый вопрос модели. Она может вернуть строку вместо списка."""
+    missing = analysis.get("missing_info")
+    questions = missing if isinstance(missing, list) else [missing]
+    return next((q.strip() for q in questions if isinstance(q, str) and q.strip()), "")
 
 def _escape_md(text: object) -> str:
     if text is None:
@@ -715,8 +741,9 @@ async def _poll_status_changes(
                 "отклонено",
             ):
                 await asyncio.to_thread(
-                    STATE_MANAGER.untrack_ticket,
+                    STATE_MANAGER.close_ticket,
                     issue_key,
+                    current_status,
                 )
             else:
                 await asyncio.to_thread(
@@ -1020,12 +1047,19 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                    "⚠️ Сначала заверши текущий запрос: выбери действие под последним сообщением бота."
                )
                return
+           waits_for_other = _is_foreign(session, user) and session["state"] == "awaiting_comment"
+           if waits_for_other or (session and session["state"] == "clarifying"):
+               await query.message.reply_text(
+                   "⚠️ Сначала нужно закончить текущий запрос: ответить на вопрос бота или отправить /cancel."
+               )
+               return
 
            # Запоминаем, что бот ждёт текст комментария.
            await asyncio.to_thread(
                STATE_MANAGER.create_session,
                chat_id,
                "",
+               user.id,
            )
 
            await asyncio.to_thread(
@@ -1169,6 +1203,15 @@ async def start_handler(
 
 async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    user = update.effective_user
+    if not _is_allowed(user.username or ""):
+        await update.message.reply_text("❌ Доступ ограничен.")
+        return
+    session = await asyncio.to_thread(STATE_MANAGER.get_session, chat_id)
+    # Админ может освободить группу, если автор запроса не отвечает.
+    if _is_foreign(session, user) and not _is_admin(user.username or ""):
+        await update.message.reply_text("❌ Это запрос другого пользователя.")
+        return
     await asyncio.to_thread(
         STATE_MANAGER.clear_session,
         chat_id,
@@ -1640,6 +1683,13 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _remind_dedup_decision(update, chat_id, session)
         return
 
+    if session and session["state"] in ("clarifying", "awaiting_comment") and _is_foreign(session, user):
+        await update.message.reply_text(
+            "⚠️ Я жду ответа от другого участника чата. Твоё сообщение я никуда не добавил. "
+            "Отправь его ещё раз, когда закончим, или напиши мне в личный чат."
+        )
+        return
+
     if session and session["state"] == "clarifying":
         await _handle_clarification(update, chat_id, text, username, session)
         return
@@ -1653,6 +1703,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         STATE_MANAGER.create_session,
         chat_id,
         text,
+        user.id,
     )
     await _process_request(update, chat_id, text, username, collected_answers=[])
 
@@ -1732,7 +1783,7 @@ async def _handle_clarification(update, chat_id, text, username, session):
         return
 
     confidence    = _safe_confidence(analysis)
-    should_reject = analysis.get("should_reject", False)
+    should_reject = parse_llm_boolean(analysis.get("should_reject"))
 
     if should_reject:
         await asyncio.to_thread(
@@ -1743,12 +1794,12 @@ async def _handle_clarification(update, chat_id, text, username, session):
         await update.message.reply_text(f"❌ *Запрос отклонён.*\nПричина: {_escape_md(_clip(reason, PREVIEW_TEXT_CHARS))}")
         return
 
-    max_rounds_reached = round_num >= CONFIG.MAX_CLARIFICATION_ROUNDS
-    if confidence >= CONFIG.CONFIDENCE_THRESHOLD or max_rounds_reached:
-        await _show_preview(update, chat_id, analysis, username, original, collected, max_rounds_reached, round_num)
+    enough_data = confidence >= CONFIG.CONFIDENCE_THRESHOLD
+    if enough_data or round_num >= CONFIG.MAX_CLARIFICATION_ROUNDS:
+        await _show_preview(update, chat_id, analysis, username, original, collected, not enough_data, round_num)
     else:
-        missing = analysis.get("missing_info", [])
-        if missing:
+        question = _next_question(analysis)
+        if question:
             await asyncio.to_thread(
                 STATE_MANAGER.update_session,
                 chat_id,
@@ -1757,7 +1808,7 @@ async def _handle_clarification(update, chat_id, text, username, session):
                 round_num,
                 analysis,
             )
-            await update.message.reply_text(f"❓ {_escape_md(_clip(missing[0], PREVIEW_TEXT_CHARS))}")
+            await update.message.reply_text(f"❓ {_escape_md(_clip(question, PREVIEW_TEXT_CHARS))}")
         else:
             await _show_preview(update, chat_id, analysis, username, original, collected, False, round_num)
 
@@ -1773,7 +1824,7 @@ async def _process_request(update, chat_id, text, username, collected_answers):
     logger.info(f"ai_analysis_completed confidence={analysis.get('confidence', 0)}")
 
     confidence    = _safe_confidence(analysis)
-    should_reject = analysis.get("should_reject", False)
+    should_reject = parse_llm_boolean(analysis.get("should_reject"))
 
     if should_reject:
         await asyncio.to_thread(
@@ -1785,8 +1836,8 @@ async def _process_request(update, chat_id, text, username, collected_answers):
         return
 
     if confidence < CONFIG.CONFIDENCE_THRESHOLD:
-        missing = analysis.get("missing_info", [])
-        if missing:
+        question = _next_question(analysis)
+        if question:
             await asyncio.to_thread(
                 STATE_MANAGER.update_session,
                 chat_id,
@@ -1795,7 +1846,7 @@ async def _process_request(update, chat_id, text, username, collected_answers):
                 1,
                 analysis,
             )
-            await update.message.reply_text(f"❓ {_escape_md(_clip(missing[0], PREVIEW_TEXT_CHARS))}")
+            await update.message.reply_text(f"❓ {_escape_md(_clip(question, PREVIEW_TEXT_CHARS))}")
             return
 
     await _show_preview(update, chat_id, analysis, username, text, collected_answers, False, 1)
@@ -1834,7 +1885,7 @@ async def _check_duplicates(message, chat_id, ctx):
         dup = result.match
         try:
             await JIRA_CLIENT.add_comment(
-                dup["key"], _repeat_request_comment(ctx["username"], ctx["raw_text"]), retries=1
+                dup["key"], _repeat_request_comment(ctx), retries=1
             )
         except Exception as error:
             logger.warning(
@@ -1986,11 +2037,7 @@ async def _link_to_suggestion(message, chat_id, token, payload):
     """Один комментарий по явному решению пользователя, без автоповтора."""
     key = payload["suggestion_key"]
     try:
-        await JIRA_CLIENT.add_comment(
-            key,
-            _repeat_request_comment(payload.get("username", ""), payload.get("raw_text", "")),
-            retries=1,
-        )
+        await JIRA_CLIENT.add_comment(key, _repeat_request_comment(payload), retries=1)
     except Exception as error:
         logger.warning(
             "dedup_link_error chat_id=%s key=%s error=%s", chat_id, key, _error_kind(error)
@@ -2019,6 +2066,7 @@ async def _score_and_preview(message, chat_id, ctx):
         "owner_id": ctx["owner_id"],
         "username": ctx["username"],
         "raw_text": ctx["raw_text"],
+        "collected_answers": ctx["collected_answers"],
         "analysis": analysis,
         "scoring":  scoring,
         "forced":   ctx["forced"],
@@ -2199,7 +2247,7 @@ async def _create_from_draft(message, chat_id, kind, draft_id, draft, username):
             STATE_MANAGER.save_failed_request,
             chat_id,
             username,
-            draft.get("raw_text", ""),
+            _whole_request(draft),
             draft.get("analysis"),
             error_kind if kind == "raw" else f"{error_kind}: {str(error)[:500]}",
         )
