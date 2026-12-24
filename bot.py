@@ -358,6 +358,10 @@ def _ticket_fields(kind: str, draft: dict) -> dict:
         "due_date": _parse_deadline(analysis),
     }
 
+def _is_foreign(session: dict | None, user) -> bool:
+    """Сессию начал другой участник группы. Старые сессии автора не хранят."""
+    return bool(session) and session["user_id"] not in (None, user.id)
+
 def _owns_draft(draft: dict, user, username: str) -> bool:
     if "owner_id" in draft:
         return draft["owner_id"] == user.id
@@ -1042,12 +1046,19 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                    "⚠️ Сначала заверши текущий запрос: выбери действие под последним сообщением бота."
                )
                return
+           waits_for_other = _is_foreign(session, user) and session["state"] == "awaiting_comment"
+           if waits_for_other or (session and session["state"] == "clarifying"):
+               await query.message.reply_text(
+                   "⚠️ Сначала нужно закончить текущий запрос: ответить на вопрос бота или отправить /cancel."
+               )
+               return
 
            # Запоминаем, что бот ждёт текст комментария.
            await asyncio.to_thread(
                STATE_MANAGER.create_session,
                chat_id,
                "",
+               user.id,
            )
 
            await asyncio.to_thread(
@@ -1191,6 +1202,15 @@ async def start_handler(
 
 async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    user = update.effective_user
+    if not _is_allowed(user.username or ""):
+        await update.message.reply_text("❌ Доступ ограничен.")
+        return
+    session = await asyncio.to_thread(STATE_MANAGER.get_session, chat_id)
+    # Админ может освободить группу, если автор запроса не отвечает.
+    if _is_foreign(session, user) and not _is_admin(user.username or ""):
+        await update.message.reply_text("❌ Это запрос другого пользователя.")
+        return
     await asyncio.to_thread(
         STATE_MANAGER.clear_session,
         chat_id,
@@ -1662,6 +1682,13 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _remind_dedup_decision(update, chat_id, session)
         return
 
+    if session and session["state"] in ("clarifying", "awaiting_comment") and _is_foreign(session, user):
+        await update.message.reply_text(
+            "⚠️ Я жду ответа от другого участника чата. Твоё сообщение я никуда не добавил. "
+            "Отправь его ещё раз, когда закончим, или напиши мне в личный чат."
+        )
+        return
+
     if session and session["state"] == "clarifying":
         await _handle_clarification(update, chat_id, text, username, session)
         return
@@ -1675,6 +1702,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         STATE_MANAGER.create_session,
         chat_id,
         text,
+        user.id,
     )
     await _process_request(update, chat_id, text, username, collected_answers=[])
 

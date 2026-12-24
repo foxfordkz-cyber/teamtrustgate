@@ -86,6 +86,8 @@ class StateManager:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
             if "draft_id" not in columns:
                 conn.execute("ALTER TABLE sessions ADD COLUMN draft_id TEXT")
+            if "user_id" not in columns:
+                conn.execute("ALTER TABLE sessions ADD COLUMN user_id INTEGER")
             conn.commit()
 
     def _transaction(self):
@@ -113,16 +115,19 @@ class StateManager:
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
                 "draft_id": row["draft_id"],
+                "user_id": row["user_id"],
             }
 
-    def create_session(self, chat_id: int, original_message: str):
+    def create_session(self, chat_id: int, original_message: str, user_id: Optional[int] = None):
+        """``user_id`` is the author. A group chat has one session for all its members."""
         now = datetime.now(timezone.utc).isoformat()
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """INSERT OR REPLACE INTO sessions
-                (chat_id, state, original_message, collected_answers, round, analysis_json, created_at, updated_at)
-                VALUES (?, 'analyzing', ?, '[]', 0, NULL, ?, ?)""",
-                (chat_id, original_message, now, now)
+                (chat_id, state, original_message, collected_answers, round, analysis_json,
+                 created_at, updated_at, user_id)
+                VALUES (?, 'analyzing', ?, '[]', 0, NULL, ?, ?, ?)""",
+                (chat_id, original_message, now, now, user_id)
             )
             conn.commit()
 
