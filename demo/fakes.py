@@ -275,6 +275,7 @@ class JiraServer:
         self.comments: list[tuple[str, str]] = []
         self.backlog: list[tuple[str, str]] = []  # newest first
         self.create_calls = 0
+        self.search_calls = 0
         self.lose_responses = 0
         self.crash = False
         self.index_lag = False
@@ -316,6 +317,7 @@ class JiraServer:
         return CallbackResult(status=201, payload={"key": key})
 
     def _search(self, _url, **kwargs):
+        self.search_calls += 1
         jql = kwargs["json"]["jql"]
         if " key IN " in jql:
             issues = [self._read(key) for key in self.issues if f'"{key}"' in jql]

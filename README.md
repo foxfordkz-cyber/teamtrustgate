@@ -82,6 +82,20 @@ The request and the model's answers below are sample data. Every bot line is wha
 [📊 Статус]  [💬 Комментарий]
 ```
 
+## How it works
+
+The path of the request in the recording above. It takes four model calls, one Jira search and one create request.
+
+1. `message_handler` checks the sender, saves the text in SQLite and asks the model for a problem statement, client, reach, risk, deadline and its confidence.
+2. The confidence is below 0.7, so the bot asks the model's question and repeats the call with the answer. After two answers it goes on in any case and marks the issue `insufficient-data` if the model is still unsure.
+3. `Deduplicator` reads the project's open issues of the last 90 days from Jira, at most 200, and asks the model about them in groups of 15. Keys that are not in the group are dropped.
+4. `Scorer` asks the model for four numbers. Python limits them, multiplies them and picks the priority.
+5. The bot saves the draft in SQLite and shows the preview. Up to here it has only read from Jira.
+6. The press on the button moves the draft from `awaiting_confirmation` to `creating_ticket` in one transaction. Then Jira receives one create request with the rep's text and the draft's label.
+7. A job asks Jira for the issue's status every five minutes and tells the rep when it changes.
+
+The bot handles one update at a time, so a slow model call delays everybody who writes at that moment.
+
 ## Architecture
 
 1. [bot.py](bot.py) handles Telegram conversations, access checks, previews and background jobs.
@@ -122,7 +136,7 @@ If scoring fails, the bot estimates priority from the extracted fields.
 
 ## What is written to Jira, and when
 
-**A new issue needs a confirmation.** Only the person whose message led to the draft can use its buttons: create, clarify or cancel. If the model fails or returns nothing usable, the bot shows a minimal draft instead of the preview: a `[RAW]` summary, Low priority and the request text. The same confirmation applies.
+**A new issue needs a confirmation.** Only the person whose message led to the draft can use its buttons: create, clarify or cancel. In a group chat only that person can answer the bot's question or send `/cancel`, except for admins, who can cancel too. If the model fails or returns nothing usable, the bot shows a minimal draft instead of the preview: a `[RAW]` summary, Low priority and the request text. The same confirmation applies.
 
 **A duplicate gets a comment without asking.** This happens only when the model confirmed the match and every newer group of issues was checked. If the Jira search or a model call failed on the way, the bot writes nothing. It shows any similar issue as an unconfirmed hint and offers to retry, continue as a new request, link to the hint or cancel. A request continued this way gets a `dedup-incomplete` label.
 

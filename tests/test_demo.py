@@ -37,6 +37,13 @@ async def test_script_is_true_after_every_step(name):
             assert len(h.jira.comments) == step.comments
 
 
+async def test_requests_of_the_normal_script_are_as_many_as_the_readme_says():
+    async with app.offline_bot() as h:
+        for step in SCENARIOS["normal"].steps:
+            await app.act(h, step)
+        assert (h.llm.calls, h.jira.search_calls, h.jira.create_calls) == (4, 1, 1)
+
+
 async def test_model_failure_goes_through_the_provider_retries():
     async with app.offline_bot() as h:
         h.llm.failing = True
