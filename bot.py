@@ -283,7 +283,7 @@ def _draft_claim_timeout() -> timedelta:
 def _raw_request_text(original: str, collected: list) -> str:
     if not collected:
         return original
-    return f"Оригинальный запрос: {original}\nУточнения: " + " | ".join(collected)
+    return f"{original}\nУточнения: " + " | ".join(collected)
 
 def _whole_request(ctx: dict) -> str:
     """Запрос вместе с ответами на вопросы бота. В старых черновиках ответов нет."""
