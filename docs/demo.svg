@@ -21,13 +21,13 @@
 @keyframes b16{0%{opacity:0}75.54%{opacity:1}}
 @keyframes b17{0%{opacity:0}86.33%{opacity:1}}
 @keyframes b18{0%{opacity:0}89.21%{opacity:1}}
-@keyframes scroll{0%{transform:translateY(0)}39.33%{transform:translateY(-190px)}41.01%{transform:translateY(-266px)}51.80%{transform:translateY(-285px)}54.68%{transform:translateY(-304px)}56.35%{transform:translateY(-475px)}63.55%{transform:translateY(-874px)}75.54%{transform:translateY(-950px)}86.33%{transform:translateY(-969px)}89.21%{transform:translateY(-988px)}}</style>
+@keyframes scroll{0%{transform:translateY(0)}39.33%{transform:translateY(-190px)}41.01%{transform:translateY(-266px)}51.80%{transform:translateY(-285px)}54.68%{transform:translateY(-304px)}56.35%{transform:translateY(-475px)}63.55%{transform:translateY(-893px)}75.54%{transform:translateY(-969px)}86.33%{transform:translateY(-988px)}89.21%{transform:translateY(-1007px)}}</style>
 <clipPath id="screen"><rect y="34" width="756" height="607"/></clipPath>
 <rect width="756" height="641" rx="8" fill="#17202b"/>
 <text x="18" y="22" fill="#94a3b5">offline demo, a recording of python -m demo</text>
 <path d="M0 33.5H756" stroke="#2c3a4a"/>
 <g clip-path="url(#screen)">
-<g class="s" style="animation-name:scroll;transform:translateY(-988px)">
+<g class="s" style="animation-name:scroll;transform:translateY(-1007px)">
 <g class="b" style="animation-name:b0" fill="#7cc4ff">
 <text x="18" y="53">$ python -m demo</text>
 </g>
@@ -116,21 +116,22 @@
 <text x="18" y="1307">              *Оригинальный запрос:*</text>
 <text x="18" y="1326">              {noformat}</text>
 <text x="18" y="1345">              Нужна выгрузка счетов</text>
-<text x="18" y="1364">              {noformat}</text>
-<text x="18" y="1402">              *AI-скоринг:* 13.0 (Low)</text>
-<text x="18" y="1421">              *Обоснование:* Демо: оценка по простым правилам, это не ответ модели.</text>
-<text x="18" y="1440">  issuetype   Story</text>
-<text x="18" y="1459">  priority    Low</text>
-<text x="18" y="1478">  labels      teamtrustgate, ai-generated, sales-request, ttg-draft-a6c57e46bb570cf8</text>
+<text x="18" y="1364">              Уточнения: Клиент Acme, CSV за месяц, сейчас бухгалтер копирует счета вручную</text>
+<text x="18" y="1383">              {noformat}</text>
+<text x="18" y="1421">              *AI-скоринг:* 13.0 (Low)</text>
+<text x="18" y="1440">              *Обоснование:* Демо: оценка по простым правилам, это не ответ модели.</text>
+<text x="18" y="1459">  issuetype   Story</text>
+<text x="18" y="1478">  priority    Low</text>
+<text x="18" y="1497">  labels      teamtrustgate, ai-generated, sales-request, ttg-draft-6deac72018887e5e</text>
 </g>
 <g class="b" style="animation-name:b16" fill="#94a3b5">
-<text x="18" y="1516">Type a new request, repeat the last one to see a duplicate, or leave with q.</text>
-<text x="18" y="1554">[Offline demo, nothing is sent anywhere. In the fake Jira so far: issues 1, comments 0]</text>
+<text x="18" y="1535">Type a new request, repeat the last one to see a duplicate, or leave with q.</text>
+<text x="18" y="1573">[Offline demo, nothing is sent anywhere. In the fake Jira so far: issues 1, comments 0]</text>
 </g>
 <g class="b" style="animation-name:b17" fill="#7cc4ff">
-<text x="18" y="1592">you&gt; q</text>
+<text x="18" y="1611">you&gt; q</text>
 </g>
 <g class="b" style="animation-name:b18" fill="#94a3b5">
-<text x="18" y="1611">The demo is over. Nothing was sent anywhere, its database is deleted.</text>
+<text x="18" y="1630">The demo is over. Nothing was sent anywhere, its database is deleted.</text>
 </g>
 </g></g></svg>

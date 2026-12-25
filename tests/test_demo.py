@@ -37,6 +37,13 @@ async def test_script_is_true_after_every_step(name):
             assert len(h.jira.comments) == step.comments
 
 
+async def test_requests_of_the_normal_script_are_as_many_as_the_readme_says():
+    async with app.offline_bot() as h:
+        for step in SCENARIOS["normal"].steps:
+            await app.act(h, step)
+        assert (h.llm.calls, h.jira.search_calls, h.jira.create_calls) == (4, 1, 1)
+
+
 async def test_model_failure_goes_through_the_provider_retries():
     async with app.offline_bot() as h:
         h.llm.failing = True
@@ -51,6 +58,16 @@ async def test_repeated_request_is_a_duplicate_of_the_created_issue():
         await h.say(REQUEST)
         assert [key for key, _ in h.jira.comments] == ["TT-100"]
         assert h.jira.create_calls == 1
+
+
+async def test_kazakh_request_reaches_jira_letter_by_letter():
+    text = "Қазпошта клиенті шот-фактураларды әр ай сайын CSV форматында жүктеуді сұрайды"
+    async with app.offline_bot() as h:
+        await h.say(text)
+        assert text in h.chat.sent[-1].visible
+        await h.tap("Создать тикет")
+        [issue] = h.jira.issues.values()
+        assert issue["summary"] == text and issue["description"].count(text) == 2
 
 
 async def test_every_button_and_command_of_the_rep_answers():
